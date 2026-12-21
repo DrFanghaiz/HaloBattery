@@ -282,6 +282,19 @@ class StorageTests(unittest.TestCase):
                                        "unseen": {"samples": []}}})
         self.assertEqual(sorted(self.load(text).devices), ["new", "unseen"])
 
+    def test_archived_cycles_survive_past_forget_after(self):
+        now = time.time()
+        cycle = {"end": now - history.FORGET_AFTER - 100, "use": 3600.0,
+                 "samples": [[0.0, 90], [3600.0, 80]], "points": [],
+                 "model": "Mouse", "source": "ninjutso", "transport": "dongle"}
+        text = json.dumps({"devices": {
+            "spare": {"seen": now - history.FORGET_AFTER - 10, "samples": [], "cycles": [cycle]},
+            "empty_old": {"seen": now - history.FORGET_AFTER - 10, "samples": [], "cycles": []},
+        }})
+        loaded = self.load(text)
+        self.assertEqual(list(loaded.devices), ["spare"])
+        self.assertEqual(len(loaded.devices["spare"]["cycles"]), 1)
+
     def test_loaded_samples_are_capped(self):
         samples = [[i, 1000 - i] for i in range(history.MAX_SAMPLES + 50)]
         h = self.load(json.dumps({"devices": {K: {"samples": samples, "seen": time.time()}}}))

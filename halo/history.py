@@ -107,7 +107,7 @@ class History:
                          "transport": str(d.get("transport") or "")}
             except (AttributeError, OverflowError, TypeError, ValueError):
                 continue                      # a damaged entry: start that device over
-            if now - entry["seen"] < FORGET_AFTER:
+            if now - entry["seen"] < FORGET_AFTER or entry["cycles"]:
                 self.devices[str(key)] = entry
 
     def save(self, force: bool = False) -> None:

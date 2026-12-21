@@ -193,6 +193,7 @@ class NativeTrayLifetimeTests(unittest.TestCase):
             tray_size=20, anim_tick=0, placeholder=None,
             pictogram=lambda st: "mouse", controller_style=lambda st: ("default", False),
             low_for=lambda st: 20, display_name=lambda st: st.name,
+            icon_text_for=lambda st: "",
             time_left_text=lambda st: "", compute_light=lambda: False)
         owner = hb.DeviceIcon.__new__(hb.DeviceIcon)
         owner.app, owner.key, owner.status = app, st.key, None

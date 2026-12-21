@@ -26,7 +26,8 @@ S = SIZE * SS
 
 RED = (232, 17, 35)
 AMBER = (255, 185, 0)
-GREEN = (16, 196, 80)
+GREEN = (12, 168, 68)       # rich emerald: high contrast on both light and dark taskbars
+CHARGE_RING_WIDTH = 5.8     # thicker static/charging arc (vs 4.0 normal) so charging stands out
 CLEAR = (0, 0, 0, 0)
 NEUTRAL_OPACITY = 230       # approximately 90%, like Windows' primary tray ink
 
@@ -305,10 +306,12 @@ def render(level: Optional[int], charging: bool, online: bool, low: int = 20,
     d = ImageDraw.Draw(img)
 
     R, w = 31.5, 4.0   # one logical pixel at the 16 px tray size
+    aw = CHARGE_RING_WIDTH if (active and charging and level is not None) else w
     box = (_r(32 - R), _r(32 - R), _r(32 + R), _r(32 + R))
 
     # ring track
-    d.ellipse(box, outline=fg + (neutral_alpha(70 if active else 45),), width=_r(w))
+    track_alpha = 95 if (active and charging and level is not None) else (70 if active else 45)
+    d.ellipse(box, outline=fg + (neutral_alpha(track_alpha),), width=_r(aw))
 
     # charge arc
     if active:
@@ -335,19 +338,19 @@ def render(level: Optional[int], charging: bool, online: bool, low: int = 20,
                 for start in range(-90, 270, 45):
                     d.arc(box, start, start + 30, fill=c, width=_r(w))
         elif lvl >= 100:
-            d.ellipse(box, outline=c, width=_r(w))
+            d.ellipse(box, outline=c, width=_r(aw))
         elif lvl > 0:
             end = -90 + 360 * max(lvl, 2) / 100
-            d.arc(box, -90, end, fill=c, width=_r(w))
-            rr = R - w / 2                      # rounded arc ends
+            d.arc(box, -90, end, fill=c, width=_r(aw))
+            rr = R - aw / 2                     # rounded arc ends
             for ang in (-90, end):
                 t = math.radians(ang)
                 x, y = 32 + rr * math.cos(t), 32 + rr * math.sin(t)
-                d.ellipse((_r(x - w / 2), _r(y - w / 2), _r(x + w / 2), _r(y + w / 2)), fill=c)
+                d.ellipse((_r(x - aw / 2), _r(y - aw / 2), _r(x + aw / 2), _r(y + aw / 2)), fill=c)
         if charging and sweep_phase is not None and lvl is not None and lvl > 0:
             # A bright segment running clockwise over the charged part of the ring:
             # the level stays readable while the motion says "charging".
-            cw = w + CHARGE_SWEEP_WIDTH
+            cw = aw + CHARGE_SWEEP_WIDTH
             rr = R - cw / 2
             for seg_start, seg_end in _sweep_segments(lvl, sweep_phase):
                 d.arc(box, seg_start, seg_end, fill=GREEN + (255,), width=_r(cw))

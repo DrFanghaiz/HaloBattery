@@ -6,6 +6,16 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.17.7] - 2026-12-21
+
+### Fixed
+- **Slimmed release package restored**: rebuilt with `--exclude-module` for unused `numpy` and `PIL` AVIF/WebP/CMS codecs and version resource metadata, bringing the portable zip back down from ~34.8 MB to ~17.5 MB.
+- **Native tray lifetime tests**: added the missing `icon_text_for` stub in `tests/test_tray_native_lifetime.py` so the 4 DPI-swap/retry tests pass again after the 1.17.5 monogram feature.
+- **Archived battery cycles survive long idle periods**: devices that already have archived `cycles` in `history.json` are no longer dropped after `FORGET_AFTER` (60 days), protecting historical cycles for spare mice.
+
+### Changed
+- **Stronger charging ring visibility**: synced the richer emerald green and slightly thicker charging arc (`CHARGE_RING_WIDTH = 5.8`, higher track contrast) from the local working tree so static charging icons stand out clearly on both light and dark taskbars.
+
 ## [1.17.6] - 2026-12-21
 
 ### Changed
