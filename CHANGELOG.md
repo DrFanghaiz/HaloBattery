@@ -6,6 +6,17 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.2] - 2026-12-22
+
+### Fixed
+- **Polling thread no longer dies silently after opening the Flyout and entering a full-screen/busy app**: `_foreground_covers_monitor()` previously passed a local `RECT` struct to process-wide `ctypes.windll.user32.GetWindowRect`, which raised an uncaught `ctypes.ArgumentError` once `flyout.py` or `icons.py` set `argtypes` to `POINTER(wintypes.RECT)`. That silently killed the polling thread in windowed builds, freezing tray icons and hiding cable-charging updates. Full-screen detection, `flyout._Win32`, and `icons._win32` now use private `ctypes.WinDLL` instances with `wintypes.RECT` and explicit 64-bit-safe signatures.
+- **Background thread resilience and crash logging**: `App.loop()` and `App.anim_loop()` now catch, log, and recover from unexpected errors instead of silently exiting, and `App.run()` installs a `threading.excepthook` that records any uncaught daemon-thread traceback to `halo_battery.log`.
+
+## [1.18.1] - 2026-12-21
+
+### Fixed
+- **Multi-resolution & High-DPI visual polish**: scaled Flyout progress bar, sparkline, and Battery Statistics chart geometry with DPI; fixed Pillow alpha replacement on chart gridlines/sleep dashes; constrained Flyout and Statistics windows within the monitor work area with scrollable layouts; and tightened light-theme and light-taskbar charging contrast to WCAG AA.
+
 ## [1.18.0] - 2026-12-21
 
 ### Added

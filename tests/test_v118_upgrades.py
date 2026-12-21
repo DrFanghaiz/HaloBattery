@@ -6,6 +6,7 @@ No real desktop windows or hardware are used.
 import os
 import subprocess
 import sys
+import threading
 import types
 import unittest
 from unittest import mock
@@ -329,6 +330,105 @@ class ResponsiveAndContrastTests(unittest.TestCase):
         l_greens = sample_greens(light_f)
         self.assertTrue(d_greens and l_greens)
         self.assertGreater(max(d_greens), max(l_greens))
+
+
+class WorkerResilienceAndWin32IsolationTests(unittest.TestCase):
+    """Regression tests for v1.18.2: ctypes.windll isolation and background thread recovery."""
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only ctypes check")
+    def test_foreground_covers_monitor_survives_mutated_windll_getwindowrect(self):
+        import ctypes
+        from ctypes import wintypes
+        old_argtypes = getattr(ctypes.windll.user32.GetWindowRect, "argtypes", None)
+        try:
+            # Exact mutation previously triggered when opening the Windows 11 Flyout
+            ctypes.windll.user32.GetWindowRect.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)
+            ]
+            res = hb._foreground_covers_monitor()
+            self.assertIn(res, (True, False, None))
+            self.assertIsInstance(hb.fullscreen_app_running(), bool)
+        finally:
+            ctypes.windll.user32.GetWindowRect.argtypes = old_argtypes
+
+    def test_app_loop_survives_unexpected_exception_and_keeps_polling(self):
+        app = hb.App.__new__(hb.App)
+        app.stop_evt = threading.Event()
+        app.wake = hb.WakeEvent()
+        app.diag_requested = threading.Event()
+        app.held = {}
+        app.was_quiet = False
+        app.cfg = dict(hb.DEFAULTS, status_file=False)
+
+        polls = []
+        applied = []
+
+        def fake_sig():
+            return ("sig", len(polls))
+
+        def fake_poll():
+            polls.append(len(polls) + 1)
+            return [DeviceStatus("ninjutso-v3", "Ninjutso Sora V3", 92, True, True, "ninjutso", transport="cable")]
+
+        def fake_apply(results):
+            applied.append(results)
+            if len(applied) >= 2:
+                app.stop_evt.set()
+
+        calls = {"quiet": 0}
+
+        def flaky_quiet():
+            calls["quiet"] += 1
+            if calls["quiet"] == 1:
+                raise RuntimeError("simulated shell probe failure")
+            return False
+
+        app.change_signature = fake_sig
+        app.poll_once = fake_poll
+        app.apply = fake_apply
+        app.quiet = flaky_quiet
+        app.write_status = lambda results: None
+        app.wait_next = lambda sig: None
+
+        with mock.patch.object(hb, "trim_working_set", lambda force=False: False), \
+                mock.patch.object(app.stop_evt, "wait", lambda timeout=None: app.stop_evt.is_set()), \
+                self.assertLogs(hb.log, level="ERROR") as logs:
+            app.loop()
+
+        self.assertEqual(len(polls), 2)
+        self.assertEqual(len(applied), 2)
+        self.assertTrue(any("simulated shell probe failure" in line for line in logs.output))
+
+    def test_anim_loop_survives_unexpected_exception_and_keeps_ticking(self):
+        app = hb.App.__new__(hb.App)
+        app.stop_evt = threading.Event()
+        app.anim_wake = threading.Event()
+        app.anim_tick = 0
+        ticks = []
+
+        class FakeIcon:
+            frames = ["f0", "f1"]
+
+            def tick(self, idx):
+                ticks.append(idx)
+                app.stop_evt.set()
+
+        app.icons = {"m": FakeIcon()}
+        calls = {"quiet": 0}
+
+        def flaky_quiet():
+            calls["quiet"] += 1
+            if calls["quiet"] == 1:
+                raise RuntimeError("simulated anim quiet failure")
+            return False
+
+        app.quiet = flaky_quiet
+        with mock.patch.object(app.stop_evt, "wait", lambda timeout=None: app.stop_evt.is_set()), \
+                self.assertLogs(hb.log, level="ERROR") as logs:
+            app.anim_loop()
+
+        self.assertEqual(ticks, [1])
+        self.assertTrue(any("simulated anim quiet failure" in line for line in logs.output))
 
 
 if __name__ == "__main__":

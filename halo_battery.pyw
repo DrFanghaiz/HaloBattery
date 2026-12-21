@@ -44,7 +44,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 APP_NAME = "HaloBattery"
 APP_TITLE = "Halo Battery"
-VERSION = "1.18.1"
+VERSION = "1.18.2"
 PRETEND_VERSION = ""             # --pretend-version 1.0.0: test the updater with a built copy
 LEGACY_NAME = "BatteryTray"      # the app's previous name (settings and autostart are migrated)
 
@@ -198,6 +198,31 @@ def __getattr__(name: str):
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_thread_excepthook_installed = False
+
+
+def _install_thread_excepthook() -> None:
+    """Log uncaught daemon-thread exceptions to halo_battery.log so windowed builds
+    never silently lose a background worker without a traceback."""
+    global _thread_excepthook_installed
+    if _thread_excepthook_installed or not hasattr(threading, "excepthook"):
+        return
+    _thread_excepthook_installed = True
+    prev = threading.excepthook
+
+    def _hook(args):
+        name = getattr(args.thread, "name", "?") if args.thread is not None else "?"
+        log.error("unhandled exception in thread %s", name,
+                  exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+        if prev is not None and sys.stderr is not None:
+            try:
+                prev(args)
+            except Exception:
+                pass
+
+    threading.excepthook = _hook
 
 
 _last_trim_at = 0.0
@@ -769,6 +794,41 @@ INPUT_WAKE_GAP = 5          # s between input-driven re-reads of a greyed (aslee
                             # seconds still sees the device wake (see wait_next, #87)
 
 
+_fs_win32_cache = None
+
+
+def _fullscreen_win32():
+    """Dedicated WinDLL handles for full-screen detection with explicit 64-bit-safe
+    argtypes/restype. Private WinDLL instances avoid colliding with other modules
+    (flyout.py, icons.py) that configure argtypes on process-wide ctypes.windll."""
+    global _fs_win32_cache
+    if _fs_win32_cache is not None:
+        return _fs_win32_cache
+    import ctypes
+    from ctypes import wintypes
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    user32 = ctypes.WinDLL("user32")
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    user32.MonitorFromWindow.restype = ctypes.c_void_p
+    user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MONITORINFO)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+    shell32 = ctypes.WinDLL("shell32")
+    shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+
+    _fs_win32_cache = (ctypes, wintypes, user32, shell32, MONITORINFO)
+    return _fs_win32_cache
+
+
 def _foreground_covers_monitor():
     """True/False when Windows can tell whether the foreground window is full screen.
 
@@ -777,26 +837,17 @@ def _foreground_covers_monitor():
     The foreground window's rectangle tells them apart; None keeps trusting the state."""
     if sys.platform != "win32":
         return None
-    import ctypes
-    from ctypes import wintypes
-
-    class RECT(ctypes.Structure):
-        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-
-    class MONITORINFO(ctypes.Structure):
-        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT),
-                    ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
-
     try:
-        user32 = ctypes.windll.user32
+        ctypes, wintypes, user32, _shell32, MONITORINFO = _fullscreen_win32()
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return None
-        rect = RECT()
+        rect = wintypes.RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             return None
         monitor = user32.MonitorFromWindow(hwnd, 2)      # MONITOR_DEFAULTTONEAREST
+        if not monitor:
+            return None
         info = MONITORINFO()
         info.cbSize = ctypes.sizeof(MONITORINFO)
         if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
@@ -804,19 +855,19 @@ def _foreground_covers_monitor():
         screen = info.rcMonitor
         return (rect.left <= screen.left and rect.top <= screen.top
                 and rect.right >= screen.right and rect.bottom >= screen.bottom)
-    except (AttributeError, OSError, ValueError):
+    except Exception:            # a shell probe must never take a worker thread down
         return None
 
 
 def fullscreen_app_running() -> bool:
     if sys.platform != "win32":
         return False
-    import ctypes
-    state = ctypes.c_int(0)
     try:
-        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
+        ctypes, _wintypes, _user32, shell32, _MONITORINFO = _fullscreen_win32()
+        state = ctypes.c_int(0)
+        if shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
             return False
-    except (AttributeError, OSError):
+    except Exception:
         return False
     if state.value not in QUNS_FULLSCREEN:
         return False
@@ -2709,35 +2760,40 @@ class App:
     def loop(self):
         first_poll = True
         while not self.stop_evt.is_set():
-            # snapshot BEFORE polling: anything that changes while the poll runs
-            # (a controller switched off mid-poll) still triggers the next poll
-            sig = self.change_signature()
-            results = self.poll_once()
             try:
-                self.apply(results)
-            except Exception:
-                log.exception("apply")
-            if first_poll:
-                first_poll = False
-                trim_working_set(force=True)
-            quiet = self.quiet()
-            if quiet != self.was_quiet:
-                self.was_quiet = quiet
-                log.info("full-screen app %s", "in front: quiet" if quiet else "gone")
-            if not quiet and self.held:
-                self.flush_held()
-            try:
-                self.write_status(results)
-            except Exception:
-                log.exception("status file")
-            if self.diag_requested.is_set():
-                self.diag_requested.clear()
+                # snapshot BEFORE polling: anything that changes while the poll runs
+                # (a controller switched off mid-poll) still triggers the next poll
+                sig = self.change_signature()
+                results = self.poll_once()
                 try:
-                    self.write_diag(results)
+                    self.apply(results)
                 except Exception:
-                    log.exception("diag")
-            self.wait_next(sig)
-            self.wake.clear()
+                    log.exception("apply")
+                if first_poll:
+                    first_poll = False
+                    trim_working_set(force=True)
+                quiet = self.quiet()
+                if quiet != self.was_quiet:
+                    self.was_quiet = quiet
+                    log.info("full-screen app %s", "in front: quiet" if quiet else "gone")
+                if not quiet and self.held:
+                    self.flush_held()
+                try:
+                    self.write_status(results)
+                except Exception:
+                    log.exception("status file")
+                if self.diag_requested.is_set():
+                    self.diag_requested.clear()
+                    try:
+                        self.write_diag(results)
+                    except Exception:
+                        log.exception("diag")
+                self.wait_next(sig)
+                self.wake.clear()
+            except Exception:
+                log.exception("loop")
+                if self.stop_evt.wait(2.0):
+                    return
 
     @staticmethod
     def usb_signature():
@@ -2877,21 +2933,26 @@ class App:
         while a full-screen game hides the taskbar."""
         step = icons.BREATH_PERIOD / icons.BREATH_FRAMES
         while not self.stop_evt.is_set():
-            self.anim_wake.clear()      # before the check: frames set after it wake the wait
-            if self.stop_evt.is_set():
-                return
-            if not any(ic.frames for ic in list(self.icons.values())):
-                self.anim_wake.wait()   # DeviceIcon._update or quit() sets it
-                continue
-            if self.quiet():
+            try:
+                self.anim_wake.clear()      # before the check: frames set after it wake the wait
+                if self.stop_evt.is_set():
+                    return
+                if not any(ic.frames for ic in list(self.icons.values())):
+                    self.anim_wake.wait()   # DeviceIcon._update or quit() sets it
+                    continue
+                if self.quiet():
+                    if self.stop_evt.wait(1.0):
+                        return
+                    continue
+                if self.stop_evt.wait(step):
+                    return
+                self.anim_tick += 1
+                for ic in list(self.icons.values()):
+                    ic.tick(self.anim_tick)
+            except Exception:
+                log.exception("anim")
                 if self.stop_evt.wait(1.0):
                     return
-                continue
-            if self.stop_evt.wait(step):
-                return
-            self.anim_tick += 1
-            for ic in list(self.icons.values()):
-                ic.tick(self.anim_tick)
 
     # ---------------- update check
     def refresh_menus(self) -> None:
@@ -3190,12 +3251,13 @@ class App:
 
     def run(self):
         log.info("start v%s", VERSION)
-        worker = threading.Thread(target=self.loop, daemon=True)
+        _install_thread_excepthook()
+        worker = threading.Thread(target=self.loop, name="poll", daemon=True)
         worker.start()
-        threading.Thread(target=self.theme_loop, daemon=True).start()
-        threading.Thread(target=self.anim_loop, daemon=True).start()
-        threading.Thread(target=self.bt_loop, daemon=True).start()
-        threading.Thread(target=self.update_loop, daemon=True).start()
+        threading.Thread(target=self.theme_loop, name="theme", daemon=True).start()
+        threading.Thread(target=self.anim_loop, name="anim", daemon=True).start()
+        threading.Thread(target=self.bt_loop, name="bluetooth", daemon=True).start()
+        threading.Thread(target=self.update_loop, name="update", daemon=True).start()
         # FlyoutHost starts its tkinter thread lazily on the first menu open or dialog,
         # avoiding ~25 MB of resident Tcl/Tk memory when the tray simply runs in background.
         try:

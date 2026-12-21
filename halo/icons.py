@@ -562,7 +562,7 @@ def _win32():
     """user32 / gdi32 with argument types set, so 64-bit handles are not truncated."""
     import ctypes
     from ctypes import wintypes
-    user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
+    user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
     for fn, res, args in (
             (user32.GetDC, ctypes.c_void_p, [ctypes.c_void_p]),
             (user32.ReleaseDC, ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]),

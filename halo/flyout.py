@@ -716,7 +716,7 @@ class _Win32:
         import ctypes
         from ctypes import wintypes
         self.ctypes, self.wintypes = ctypes, wintypes
-        u = self.user32 = ctypes.windll.user32
+        u = self.user32 = ctypes.WinDLL("user32")
         u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
         u.MonitorFromPoint.restype = ctypes.c_void_p
         u.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
@@ -731,13 +731,13 @@ class _Win32:
         if self.swca is not None:
             self.swca.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         try:
-            self.dwm = ctypes.windll.dwmapi
+            self.dwm = ctypes.WinDLL("dwmapi")
             self.dwm.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD,
                                                       ctypes.c_void_p, wintypes.DWORD]
         except (OSError, AttributeError):
             self.dwm = None
         try:
-            self.shcore = ctypes.windll.shcore
+            self.shcore = ctypes.WinDLL("shcore")
             self.shcore.GetDpiForMonitor.argtypes = [ctypes.c_void_p, ctypes.c_int,
                                                     ctypes.POINTER(wintypes.UINT),
                                                     ctypes.POINTER(wintypes.UINT)]
