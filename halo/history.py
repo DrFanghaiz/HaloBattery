@@ -6,9 +6,11 @@ that is suspended adds nothing, so the estimate is "hours of use left", not hour
 the clock. A long gap between two readings (the PC slept, the app was closed) counts
 as MAX_GAP at most.
 
-The history starts over when the device charges: seen charging, or its level jumps up
-by RESET_RISE or more (charged while the app was not running, or a fresh battery). The
-drain rate is a least-squares fit of the level against the time used since then, and
+The current-cycle estimate starts over when the device charges: seen charging, or its
+level jumps up by RESET_RISE or more (charged while the app was not running, or a
+fresh battery). The finished cycle (samples + feature points) is first appended to
+`cycles` and kept there for later analysis; only the current-cycle estimate clears.
+The drain rate is a least-squares fit of the level against the time used since then, and
 no estimate is given until the device has been used for MIN_SPAN and dropped MIN_DROP
 percentage points, so the first reading after a charge does not produce a wild guess.
 
@@ -27,7 +29,7 @@ MIN_SPAN = 3600.0        # s of use since the charge before an estimate is given
 MIN_DROP = 5             # percentage points dropped since the charge, likewise
 RESET_RISE = 3           # a rise this large without "charging" means it was charged
 MAX_SAMPLES = 400        # per device; the oldest are dropped
-MAX_POINTS = 288         # per device: 24 h at one point every 5 minutes
+MAX_POINTS = 20000       # per device in the current cycle (~70 days at 5 min)
 POINT_EVERY = 300.0      # s between feature points
 FORGET_AFTER = 60 * 86400.0   # a device not seen for this long is forgotten
 SAVE_EVERY = 300.0       # s between writes of history.json
@@ -79,9 +81,28 @@ class History:
                     points.append([float(p[0]), int(p[1]), int(p[2]), int(p[3]),
                                    None if p[4] is None else float(p[4])])
                 points = points[-MAX_POINTS:]
+                cycles = []
+                for c in d.get("cycles", []) if isinstance(d.get("cycles"), list) else []:
+                    if not isinstance(c, dict):
+                        continue
+                    try:
+                        cs = [[float(u), int(l)] for u, l in c.get("samples", [])]
+                        cp = []
+                        for p in c.get("points", []) if isinstance(c.get("points"), list) else []:
+                            if isinstance(p, list) and len(p) >= 5:
+                                cp.append([float(p[0]), int(p[1]), int(p[2]), int(p[3]),
+                                           None if p[4] is None else float(p[4])])
+                        cycles.append({"end": c.get("end"), "use": float(c.get("use", 0.0)),
+                                       "samples": cs, "points": cp,
+                                       "model": str(c.get("model") or ""),
+                                       "source": str(c.get("source") or ""),
+                                       "transport": str(c.get("transport") or "")})
+                    except (AttributeError, OverflowError, TypeError, ValueError):
+                        continue
                 entry = {"use": float(d.get("use", 0.0)), "last": None,
                          "seen": float(d.get("seen", now)), "samples": samples,
-                         "points": points, "model": str(d.get("model") or ""),
+                         "points": points, "cycles": cycles,
+                         "model": str(d.get("model") or ""),
                          "source": str(d.get("source") or ""),
                          "transport": str(d.get("transport") or "")}
             except (AttributeError, OverflowError, TypeError, ValueError):
@@ -122,45 +143,65 @@ class History:
         d = self.devices.get(key)
         if d is None:
             d = self.devices[key] = {"use": 0.0, "last": None, "seen": now,
-                                     "samples": [], "points": [],
+                                     "samples": [], "points": [], "cycles": [],
                                      "model": model, "source": source, "transport": transport}
         for name, value in (("model", model), ("source", source), ("transport", transport)):
             if value and d.get(name) != value:
                 d[name] = value
                 self.dirty = True
         d["seen"] = now
-        points = d.setdefault("points", [])
-        if not points or now - points[-1][0] >= POINT_EVERY:
-            points.append([float(now), int(level), int(bool(charging)),
-                           int(bool(online)), None if idle is None else round(float(idle), 1)])
-            del points[:-MAX_POINTS]
-            self.dirty = True
         if charging:
             if d["samples"] or d["use"]:
                 self._reset(d)
+            self._append_point(d, now, level, charging, online, idle)
             d["last"] = None
             return
         if not online:
+            self._append_point(d, now, level, charging, online, idle)
             d["last"] = None                  # asleep: the time until it wakes does not count
             return
+        samples = d["samples"]
+        if samples and level >= samples[-1][1] + RESET_RISE:
+            self._reset(d)                    # charged somewhere the app did not see
+            samples = d["samples"]
+        self._append_point(d, now, level, charging, online, idle)
         if d["last"] is not None:
             d["use"] += min(max(now - d["last"], 0.0), MAX_GAP)
             # the use time is part of the estimate (a level that sits still slows the
             # rate down), so a restart must keep it too, not only the samples
             self.dirty = True
         d["last"] = now
-        samples = d["samples"]
-        if samples and level >= samples[-1][1] + RESET_RISE:
-            self._reset(d)                    # charged somewhere the app did not see
-            samples = d["samples"]
         if not samples or level < samples[-1][1]:
             samples.append([d["use"], level])  # a small rise is jitter: not a new sample
             del samples[:-MAX_SAMPLES]
             self.dirty = True
 
+    def _append_point(self, d: dict, now: float, level: int, charging: bool,
+                      online: bool, idle: Optional[float]) -> None:
+        points = d.setdefault("points", [])
+        if not points or now - points[-1][0] >= POINT_EVERY:
+            points.append([float(now), int(level), int(bool(charging)),
+                           int(bool(online)), None if idle is None else round(float(idle), 1)])
+            del points[:-MAX_POINTS]
+            self.dirty = True
+
     def _reset(self, d: dict) -> None:
+        """Archive the finished cycle (for later analysis) and start a new one."""
+        if d.get("samples") or d.get("use"):
+            points = d.get("points") or []
+            d.setdefault("cycles", []).append({
+                "end": points[-1][0] if points else d.get("last"),
+                "use": float(d.get("use", 0.0)),
+                "samples": [list(s) for s in d.get("samples", [])],
+                "points": [list(p) for p in points],
+                "model": d.get("model", ""),
+                "source": d.get("source", ""),
+                "transport": d.get("transport", ""),
+            })
         d["use"] = 0.0
         d["samples"] = []
+        d["points"] = []
+        d["last"] = None
         self.dirty = True
 
     # ---------------- estimate
@@ -255,5 +296,5 @@ class History:
             s = d["samples"]
             est = (f"{r * 3600:.2f} %/h of use" if r is not None else "no estimate yet")
             lines.append(f"[{key}] {len(s)} sample(s), {d['use'] / 3600:.1f} h of use since "
-                         f"the last charge, {est}")
+                         f"the last charge, {est}, {len(d.get('cycles', []))} archived cycle(s)")
         return lines or ["(no history yet)"]

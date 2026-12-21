@@ -184,6 +184,37 @@ class LevelTests(unittest.TestCase):
         self.assertIsNone(h.rate(K))
         self.assertIsNone(h.devices[K]["last"])
 
+    def test_charging_archives_the_finished_cycle(self):
+        h = History()
+        end = drain(h)
+        h.record(K, 71, True, True, end + 60.0)
+        d = h.devices[K]
+        self.assertEqual(len(d["cycles"]), 1)
+        cycle = d["cycles"][0]
+        self.assertEqual(cycle["samples"][0][1], 80)
+        self.assertEqual(cycle["samples"][-1][1], 70)
+        self.assertGreater(cycle["use"], 0)
+        self.assertTrue(cycle["points"])
+
+    def test_a_big_rise_archives_the_old_cycle_too(self):
+        h = History()
+        end = drain(h)
+        h.record(K, 100, False, True, end + 60.0)
+        self.assertEqual(len(h.devices[K]["cycles"]), 1)
+        self.assertEqual(h.devices[K]["samples"], [[0.0, 100]])
+        self.assertEqual(h.devices[K]["cycles"][0]["samples"][-1][1], 70)
+
+    def test_cycles_accumulate_over_multiple_charges(self):
+        h = History()
+        end = drain(h)
+        h.record(K, 100, True, True, end + 60.0)
+        for i in range(6):
+            h.record(K, 100 - i, False, True, end + 120.0 + i * 600.0)
+        h.record(K, 50, True, True, end + 5000.0)
+        self.assertEqual(len(h.devices[K]["cycles"]), 2)
+        self.assertEqual(h.devices[K]["samples"], [])
+        self.assertEqual(h.devices[K]["cycles"][-1]["samples"][0][1], 100)
+
     def test_first_ever_reading_while_charging_starts_empty(self):
         h = History()
         h.record(K, 40, True, True, 0.0)
@@ -272,6 +303,18 @@ class StorageTests(unittest.TestCase):
         again.load()
         self.assertEqual(again.devices[K]["samples"], h.devices[K]["samples"])
         self.assertAlmostEqual(again.rate(K), h.rate(K), places=9)
+
+    def test_charge_cycles_survive_save_and_load(self):
+        h = History(self.path)
+        end = drain(h, t0=time.time() - 7000)
+        h.record(K, 71, True, True, end + 60.0)
+        h.save(force=True)
+        again = History(self.path)
+        again.load()
+        self.assertEqual(len(again.devices[K]["cycles"]), 1)
+        self.assertEqual(again.devices[K]["cycles"][0]["samples"],
+                         h.devices[K]["cycles"][0]["samples"])
+        self.assertEqual(len(again.devices[K]["points"]), 1)   # the charge point starts the new cycle
 
     def test_save_is_throttled_unless_forced_and_only_when_dirty(self):
         h = History(self.path)

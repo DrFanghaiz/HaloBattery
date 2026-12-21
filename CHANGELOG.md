@@ -6,6 +6,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.17.6] - 2026-12-21
+
+### Changed
+- **Battery history keeps every charge cycle**: when charging (or a sudden level rise) starts a new cycle, the finished cycle's `samples` and feature `points` are archived in `cycles` instead of being discarded. The current-cycle estimate resets as before; old history files load with an empty `cycles` list.
+- Feature point retention in the current cycle rises from 288 (about 24 h) to 20,000 (~70 days at 5 minutes), so long cycles are not truncated before they can be archived.
+
 ## [1.17.5] - 2026-11-25
 
 ### Added
