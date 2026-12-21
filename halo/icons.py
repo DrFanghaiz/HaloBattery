@@ -349,9 +349,9 @@ def render(level: Optional[int], charging: bool, online: bool, low: int = 20,
                 d.ellipse((_r(x - aw / 2), _r(y - aw / 2), _r(x + aw / 2), _r(y + aw / 2)), fill=c)
         if charging and sweep_phase is not None and lvl is not None and lvl > 0:
             # A bright comet-like segment running clockwise over the charged part of
-            # the ring: a soft fading tail behind a crisp bright head makes motion
-            # read smoothly even at 16-20 px while keeping the level readable.
-            _draw_comet_sweep(d, box, R, aw, lvl, sweep_phase)
+            # the ring: a soft fading tail behind a crisp head makes motion read
+            # smoothly even at 16-20 px on both dark and light taskbars.
+            _draw_comet_sweep(d, box, R, aw, lvl, sweep_phase, light_taskbar=bool(light_taskbar))
 
     # the percentage, or else the device pictogram
     kind = KINDS.get(badge)
@@ -411,14 +411,19 @@ def _sweep_segments(level: int, phase: float):
 
 
 def _draw_comet_sweep(d: ImageDraw.ImageDraw, box, R: float, aw: float,
-                      level: int, sweep_phase: float) -> None:
-    """Draw a smooth comet-style charging highlight (soft fading tail + bright head)."""
+                      level: int, sweep_phase: float, *, light_taskbar: bool = False) -> None:
+    """Draw a smooth comet-style charging highlight (soft fading tail + crisp head).
+
+    Dark taskbars use a luminous bright-mint head over the emerald track; light
+    taskbars use a deeper high-contrast emerald head so the pulse never washes out.
+    """
     head_start = -90.0 + 360.0 * (sweep_phase % 1.0)
-    # Soft trailing glow bands first, then the crisp bright head on top.
+    tail_rgb = (10, 152, 60) if light_taskbar else GREEN
+    # Soft trailing glow bands first, then the crisp head on top.
     for offset, span, extra_w, alpha in _COMET_TAIL:
         tw = aw + extra_w
         rr = R - tw / 2
-        fill = GREEN + (alpha,)
+        fill = tail_rgb + (alpha,)
         for seg_start, seg_end in _clipped_arc_pieces(level, head_start + offset, span):
             d.arc(box, seg_start, seg_end, fill=fill, width=_r(tw))
             for ang in (seg_start, seg_end):
@@ -428,7 +433,7 @@ def _draw_comet_sweep(d: ImageDraw.ImageDraw, box, R: float, aw: float,
                            _r(x + tw / 2), _r(y + tw / 2)), fill=fill)
     cw = aw + CHARGE_SWEEP_WIDTH
     rr = R - cw / 2
-    head_color = (34, 214, 102, 255)
+    head_color = (6, 138, 52, 255) if light_taskbar else (42, 224, 112, 255)
     for seg_start, seg_end in _sweep_segments(level, sweep_phase):
         d.arc(box, seg_start, seg_end, fill=head_color, width=_r(cw))
         for ang in (seg_start, seg_end):
@@ -483,7 +488,8 @@ def charging_frames(level: Optional[int], online: bool, low: int = 20,
     base = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     bd = ImageDraw.Draw(base)
     bd.ellipse(box, outline=fg + (neutral_alpha(95),), width=_r(aw))
-    c = GREEN + (int(255 * CHARGE_BASE_ALPHA / 255.0),)
+    base_a = 105 if light_taskbar else CHARGE_BASE_ALPHA
+    c = GREEN + (int(255 * base_a / 255.0),)
     if lvl >= 100:
         bd.ellipse(box, outline=c, width=_r(aw))
     else:
@@ -508,7 +514,7 @@ def charging_frames(level: Optional[int], online: bool, low: int = 20,
     for i in range(CHARGE_SWEEP_FRAMES):
         canvas = base.copy()
         d = ImageDraw.Draw(canvas)
-        _draw_comet_sweep(d, box, R, aw, lvl, i / CHARGE_SWEEP_FRAMES)
+        _draw_comet_sweep(d, box, R, aw, lvl, i / CHARGE_SWEEP_FRAMES, light_taskbar=bool(light_taskbar))
         out = canvas.resize((size, size), sampling)
         if glyph_layer is not None:
             out = Image.alpha_composite(out, glyph_layer)

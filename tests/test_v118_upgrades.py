@@ -208,5 +208,128 @@ class StatsModuleTests(HideRenameTestCase):
         self.assertIn("电量统计与历史…", [r.text for r in rows])
 
 
+class ResponsiveAndContrastTests(unittest.TestCase):
+    @staticmethod
+    def _contrast(hex1: str, hex2: str) -> float:
+        def lum(h):
+            rgb = flyout.parse_argb(h)[1:]
+            def lin(v):
+                v = v / 255.0
+                return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+            r, g, b = (lin(c) for c in rgb)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        l1, l2 = lum(hex1), lum(hex2)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+    def test_wcag_aa_contrast_across_dark_and_light_surfaces(self):
+        from halo import whatsnew
+        for light in (False, True):
+            fc = flyout.colours(light)
+            f_bg = "#%02x%02x%02x" % flyout.parse_argb(flyout.PALETTE[light]["tint"])[1:]
+            wc = whatsnew.colours(light, None)
+            card_bg = flyout.over("#0C000000" if light else "#12FFFFFF", wc["base_rgb"])
+            self.assertGreaterEqual(self._contrast(fc["text"], f_bg), 4.5)
+            self.assertGreaterEqual(self._contrast(fc["muted"], f_bg), 4.5)
+            self.assertGreaterEqual(self._contrast(wc["muted"], card_bg), 4.5)
+            for kind in ("normal", "charging", "low", "critical", "inactive"):
+                col = flyout.bar_colour(kind, light)
+                self.assertGreaterEqual(self._contrast(col, f_bg), 4.5, f"{light} {kind} panel")
+                self.assertGreaterEqual(self._contrast(col, card_bg), 4.5, f"{light} {kind} card")
+
+    def test_ellipsize_respects_max_width(self):
+        m = lambda s: len(s) * 8
+        self.assertEqual(flyout.ellipsize("Sora V3", 200, m), "Sora V3")
+        trimmed = flyout.ellipsize("Logitech G PRO X SUPERLIGHT 2 DEX", 80, m)
+        self.assertTrue(trimmed.endswith("…"))
+        self.assertLessEqual(m(trimmed), 80)
+
+    def test_flyout_panel_clamps_and_scrolls_on_short_screens(self):
+        from pystray import Menu, MenuItem as Item
+        menu = Menu(*[Item(f"Device provider {i}", lambda: None) for i in range(60)])
+        host = flyout.FlyoutHost()
+        st = types.SimpleNamespace(
+            scale=1.5, px=lambda v: max(1, round(v * 1.5)), line=24,
+            font=types.SimpleNamespace(measure=lambda s: len(s) * 10),
+            chevron_font=types.SimpleNamespace(measure=lambda g: 14),
+            check_font=types.SimpleNamespace(measure=lambda g: 14),
+            glyph=lambda g: g,
+        )
+        p = flyout._Panel(host, menu, st, None, None)
+        p.x, p.y = 100, 20
+        work = (0, 0, 1366, 718)
+        p.fit_work(work)
+        self.assertLessEqual(p.h, 718)
+        self.assertGreater(p.max_scroll, 0)
+        self.assertEqual(p.hit(140, 20 + p.rows[0].y + 5), (0, None))
+        p.scroll_y = p.rows[20].y
+        idx, _part = p.hit(140, 20 + 5)
+        self.assertEqual(idx, 20)
+        p.hover = 20
+        hb_box = p.highlight_box()
+        self.assertIsNotNone(hb_box)
+        self.assertGreaterEqual(hb_box[1], 0)
+        self.assertLessEqual(hb_box[3], p.h)
+
+    def test_flyout_layout_wraps_header_with_bold_title_font(self):
+        from pystray import Menu, MenuItem as Item
+        hdr = flyout.HeaderItem(
+            lambda: "Logitech G PRO X SUPERLIGHT 2 DEX",
+            lambda: "85%",
+            edit=lambda icon: None,
+            metric=lambda: ("85", "%", "normal", "8K"),
+        )
+        st = types.SimpleNamespace(
+            px=lambda v: v, line=17, metric_line=28, caption_line=14,
+            title_font=types.SimpleNamespace(measure=lambda s: len(s) * 9),
+            glyph=lambda g: g,
+        )
+        rows = flyout.build_rows(Menu(hdr, Item("Exit", lambda: None)))
+        w, _h = flyout.layout(rows, st, lambda s: len(s) * 7, lambda g: 10)
+        room = flyout.header_text_width(w, st) - flyout.EDIT_GAP - flyout.BUTTON_W
+        for txt, is_det in rows[0].lines:
+            if not is_det:
+                self.assertLessEqual(st.title_font.measure(txt), room)
+
+    def test_stats_dialog_fits_all_resolutions_and_dpis(self):
+        envs = [
+            ((0, 0, 1280, 680), 1.0),
+            ((0, 0, 1366, 718), 1.25),
+            ((0, 0, 1920, 996), 1.75),
+            ((0, 0, 3840, 2016), 3.0),
+            ((0, 0, 1080, 1812), 2.25),
+        ]
+        for work, scale in envs:
+            w, h, ch, vr = stats.fit_dialog_size(work, scale, tab_rows=2, cycle_count=6)
+            self.assertLessEqual(w, work[2] - work[0], f"{work}@{scale}")
+            self.assertLessEqual(h, work[3] - work[1], f"{work}@{scale}")
+            self.assertGreaterEqual(ch, round(68 * scale))
+            self.assertGreaterEqual(vr, 1)
+
+    def test_high_dpi_chart_gridlines_stay_soft_and_proportional(self):
+        pts = [(1000.0 + i * 600.0, max(10, 100 - i * 4), 1 if i == 10 else 0, 1) for i in range(15)]
+        for light in (False, True):
+            img1 = stats.render_history_chart(476, 136, pts, "normal", light, dpi_scale=1.0, pad_left_px=44)
+            img3 = stats.render_history_chart(1428, 408, pts, "normal", light, dpi_scale=3.0, pad_left_px=132)
+            self.assertEqual(img1.size, (476, 136))
+            self.assertEqual(img3.size, (1428, 408))
+            # Top 100% gridline must remain soft (never pure black or pure white from alpha overwrite)
+            grid_px = img3.getpixel((300, 36))
+            self.assertNotEqual(grid_px, (0, 0, 0))
+            self.assertNotEqual(grid_px, (255, 255, 255))
+
+    def test_light_taskbar_comet_head_is_darker_than_dark_taskbar_head(self):
+        dark_f = icons.charging_frames(80, True, 20, False, badge="mouse", size=32)[12]
+        light_f = icons.charging_frames(80, True, 20, True, badge="mouse", size=32)[12]
+        # Sample bright green pixels (g > r + 40 and g > b + 40)
+        def sample_greens(im):
+            raw = im.tobytes()
+            return [raw[i + 1] for i in range(0, len(raw), 4)
+                    if raw[i + 3] > 200 and raw[i + 1] > raw[i] + 40 and raw[i + 1] > raw[i + 2] + 40]
+        d_greens = sample_greens(dark_f)
+        l_greens = sample_greens(light_f)
+        self.assertTrue(d_greens and l_greens)
+        self.assertGreater(max(d_greens), max(l_greens))
+
+
 if __name__ == "__main__":
     unittest.main()

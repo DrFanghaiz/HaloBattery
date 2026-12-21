@@ -77,7 +77,7 @@ PALETTE = {
             "link": "#99EBFF",
             "thumb": "#59FFFFFF", "thumb_hover": "#8CFFFFFF", "track": "#14000000",
             "border": "#33FFFFFF"},
-    True: {"tint": "#C8F3F3F3", "text": "#1A1A1A", "muted": "#991A1A1A",            # light
+    True: {"tint": "#C8F3F3F3", "text": "#1A1A1A", "muted": "#B81A1A1A",            # light (WCAG AA >= 4.5:1)
            "line": "#14000000", "hover": "#0F000000", "accent": "#005FB8",
            "accent_hover": "#1A6EC0", "on_accent": "#FFFFFF",
            "link": "#005FB8",
@@ -578,7 +578,9 @@ class WhatsNewWindow:
 
     def _build(self, work) -> None:
         tk, c, px = self.tk, self.c, self.px
-        self.w = px(WIDTH)
+        work_w = max(240, work[2] - work[0])
+        work_h = max(240, work[3] - work[1])
+        self.w = min(px(WIDTH), max(min(work_w, px(300)), work_w - px(24)))
         inner = self.w - 2 * px(PAD)
         # the body is drawn first (on its own canvas) to know its height
         self.win = self._toplevel(c["key"])
@@ -589,8 +591,6 @@ class WhatsNewWindow:
                               width=inner, height=1)
         body_h = self._draw_body(inner)
         self.body_h_full = body_h
-        self.body_h = min(body_h, px(BODY_MAX_H))
-        self.body.configure(height=self.body_h, scrollregion=(0, 0, inner, body_h))
 
         # header
         top = px(PAD)
@@ -608,6 +608,13 @@ class WhatsNewWindow:
         title_h = self.f_title.metrics("linespace")
         sub = subtitle(self.from_version, self.date, language=self.language)
         header_h = eyebrow_h + title_h + (label_h if sub else 0)
+        # Clamp body viewport height to the monitor's usable work area so short/high-DPI
+        # screens scroll instead of clipping the footer button off-screen.
+        chrome_h = (top + max(header_h, px(LOGO)) + px(20) + px(20)
+                    + px(FOOTER_GAP) + px(BUTTON_H) + px(PAD))
+        max_body_h = max(px(96), min(px(BODY_MAX_H), work_h - chrome_h - px(24)))
+        self.body_h = min(body_h, max_body_h)
+        self.body.configure(height=self.body_h, scrollregion=(0, 0, inner, body_h))
         y = top
         cv.create_text(x_text, y, text=self.tr("whatsnew.title"), font=self.f_eyebrow, fill=c["link"], anchor="nw",
                        tags="accent")
