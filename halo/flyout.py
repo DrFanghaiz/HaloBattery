@@ -53,9 +53,12 @@ CHEVRON_GAP = 16                     # between the text and the submenu chevron
 SEP_MARGIN_X, SEP_MARGIN_Y = 12, 4
 HEADER_PAD_T, HEADER_PAD_B = 8, 8     # inside the header (above its title, below its detail)
 HEADER_LINE_GAP = 2                  # between the title and the detail
-BAR_H = 4                            # slim Windows 11 Fluent progress bar height
+BAR_H = 6                            # smooth Windows 11 Fluent stadium progress bar height
 BAR_GAP = 7                          # vertical gap above the battery bar / peer list
-PEER_GAP = 3                         # vertical gap between peer device summary rows
+SPARK_H = 38                         # compact anti-aliased battery trend sparkline height
+SPARK_GAP = 8                        # vertical gap above the sparkline section
+METRIC_GAP = 4                       # vertical gap around the large headline metric
+PEER_GAP = 4                         # vertical gap between peer device summary rows
 SECTION_PAD_T, SECTION_PAD_B = 6, 2  # above and below a Preferences group caption
 EDIT_GAP = 8                         # between the header's title and its pencil button
 BUTTON_W, BUTTON_H, BUTTON_RADIUS = 28, 26, 4
@@ -64,7 +67,13 @@ COUNTER_GAP = 16                     # between the text and the - button
 MENU_GAP = 8                         # between the taskbar and the menu
 SUB_OVERLAP = 2                      # a submenu overlaps its parent by this much
 SUB_RAISE = 5                        # a submenu's top is this much above its item
-FADE_MS = 120
+FADE_MS = 140
+SLIDE_PX = 6                         # subtle directional entrance travel at 100% DPI
+SUB_SLIDE_PX = 5                     # submenu lateral entrance travel
+HOVER_GLIDE_MS = 75                  # crisp non-overshooting highlight glide between rows
+BAR_ANIM_MS = 220                    # smooth progress fill reveal when the flyout opens
+SHIMMER_PERIOD_MS = 2000             # soft charging flow cycle while the flyout is open
+SHIMMER_STEPS = 18                   # quantized shimmer frames so PIL rendering stays light
 SUBMENU_DELAY_MS = 200               # hover this long to open / switch a submenu
 POLL_MS = 30                         # outside clicks and focus, while the menu is open
 
@@ -277,6 +286,25 @@ class CounterItem(Item):
         return True
 
 
+def ease_out_cubic(t: float) -> float:
+    """Smooth deceleration curve with zero overshoot (for menu entrance & glide)."""
+    u = max(0.0, min(1.0, float(t)))
+    inv = 1.0 - u
+    return 1.0 - inv * inv * inv
+
+
+def entrance_offset(taskbar: Optional[Rect], work: Rect, scale: float = 1.0) -> Tuple[int, int]:
+    """Subtle starting offset (dx, dy) pointing back toward the taskbar edge."""
+    d = max(1, round(SLIDE_PX * scale))
+    if taskbar is None:
+        return (0, d)
+    tl, tt, tr, tb = taskbar
+    left, top, _right, _bottom = work
+    if tr - tl > tb - tt:
+        return (0, d) if tt > top else (0, -d)
+    return (d, 0) if tl > left else (-d, 0)
+
+
 # ------------------------------------------------------------------ header item
 class HeaderItem(Item):
     """The heading at the top of a menu: a title (the device's name) and a detail
@@ -288,18 +316,28 @@ class HeaderItem(Item):
     dim until the mouse is over it; the classic menu cannot show it, so keep an
     ordinary item for it there (classic_only()).
 
+    Optional Flyout-only visual extensions:
+    * `metric`: () -> (value_str, unit_str, color_kind, badge_tag) for a clear headline number;
+    * `bar`: () -> (level, color_kind) or (level, color_kind, low_threshold) for the progress pill;
+    * `sparkline`: () -> (points_triplets, color_kind, caption) for a recent battery curve;
+    * `peers`: () -> [(name, value_str, color_kind), ...] for aligned multi-device status rows.
+
     The classic menu (and anything else that does not know this class) sees one
     disabled item "title: detail"."""
 
     def __init__(self, title: Callable[[], str], detail: Callable[[], str] = lambda: "",
                  edit: Optional[Callable[[object], None]] = None, *,
-                 bar: Optional[Callable[[], Optional[Tuple[Optional[int], str]]]] = None,
+                 bar: Optional[Callable[[], Optional[tuple]]] = None,
                  peers: Optional[Callable[[], Sequence[Tuple[str, str, str]]]] = None,
+                 metric: Optional[Callable[[], Optional[Tuple[str, str, str, str]]]] = None,
+                 sparkline: Optional[Callable[[], Optional[Tuple[Sequence[Tuple[float, int, int]], str, str]]]] = None,
                  **kwargs):
         self._title, self._detail = title, detail
         self.edit = edit
         self.bar = bar
         self.peers = peers
+        self.metric = metric
+        self.sparkline = sparkline
 
         def text(_item):
             t, d = self.title(), self.detail()
@@ -341,54 +379,17 @@ def bar_colour(kind: str, light: bool) -> str:
     return "#0F6CBD" if light else "#4CC2FF"
 
 
-def render_bar_image(width: int, height: int, level: Optional[int], kind: str, light: bool):
-    """Render a 4x supersampled anti-aliased stadium progress bar for a colour-key canvas.
-
-    Exterior pixels use the exact transparent colour key `c["key"]` so Windows 11
-    acrylic shows around the rounded ends; interior and edge pixels are blended over
-    the theme's `tint` RGB (nudged away from `key` if identical) so there is neither
-    stair-stepping nor colour-key punching.
-    """
-    from PIL import Image, ImageDraw
-    w = max(2, int(width))
-    h = max(2, int(height))
-    scale = 4
-    w4, h4 = w * scale, h * scale
-    r4 = h4 // 2
-
+def _composite_rgba_over_key(small, light: bool):
+    """Blend an RGBA PIL image over the acrylic tint RGB, keeping fully transparent
+    pixels on the exact colour key and nudging interior pixels away from the key."""
+    from PIL import Image
+    w, h = small.size
     p = PALETTE[light]
     _ta, tr, tg, tb = parse_argb(p["tint"])
     base = (tr, tg, tb)
     c = colours(light)
     _, kr, kg, kb = parse_argb(c["key"])
     key_rgb = (kr, kg, kb)
-
-    # Subtle Fluent track colour laid over the acrylic tint
-    track_hex = over("#17000000" if light else "#24FFFFFF", base)
-    _, trk_r, trk_g, trk_b = parse_argb(track_hex)
-    _, fil_r, fil_g, fil_b = parse_argb(bar_colour(kind, light))
-
-    mask = Image.new("L", (w4, h4), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w4 - 1, h4 - 1), radius=r4, fill=255)
-
-    art = Image.new("RGBA", (w4, h4), (trk_r, trk_g, trk_b, 255))
-    if level is not None and level > 0:
-        pct = max(0, min(100, int(level)))
-        if pct >= 100:
-            fill_w4 = w4
-        else:
-            fill_w4 = max(h4, round(w4 * pct / 100))
-            # Leave at least a visible rounded track cap when below 100 % so 95-99 %
-            # never pinches the remaining track into a 1 px stray dot.
-            if w4 - fill_w4 < max(scale * 2, r4):
-                fill_w4 = max(h4, w4 - max(scale * 2, r4))
-        ImageDraw.Draw(art).rounded_rectangle(
-            (0, 0, min(w4, fill_w4) - 1, h4 - 1),
-            radius=r4,
-            fill=(fil_r, fil_g, fil_b, 255),
-        )
-    art.putalpha(mask)
-    small = art.resize((w, h), Image.Resampling.BOX)
 
     out = Image.new("RGB", (w, h), key_rgb)
     src = small.load()
@@ -406,6 +407,195 @@ def render_bar_image(width: int, height: int, level: Optional[int], kind: str, l
                 mb = mb - 1 if mb > 0 else mb + 1
             dst[x, y] = (mr, mg, mb)
     return out
+
+
+def render_bar_image(width: int, height: int, level: Optional[int], kind: str, light: bool, *,
+                     fill_ratio: float = 1.0, shimmer_phase: Optional[float] = None,
+                     low_threshold: Optional[int] = None):
+    """Render a 4x supersampled anti-aliased stadium progress bar for a colour-key canvas.
+
+    Exterior pixels use the exact transparent colour key `c["key"]` so Windows 11
+    acrylic shows around the rounded ends; interior and edge pixels are blended over
+    the theme's `tint` RGB (nudged away from `key` if identical) so there is neither
+    stair-stepping nor colour-key punching.
+    """
+    from PIL import Image, ImageDraw
+    w = max(2, int(width))
+    h = max(2, int(height))
+    scale = 4
+    w4, h4 = w * scale, h * scale
+    r4 = h4 // 2
+
+    p = PALETTE[light]
+    _ta, tr, tg, tb = parse_argb(p["tint"])
+    base = (tr, tg, tb)
+
+    # Subtle Fluent track colour laid over the acrylic tint
+    track_hex = over("#17000000" if light else "#24FFFFFF", base)
+    _, trk_r, trk_g, trk_b = parse_argb(track_hex)
+    _, fil_r, fil_g, fil_b = parse_argb(bar_colour(kind, light))
+
+    mask = Image.new("L", (w4, h4), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w4 - 1, h4 - 1), radius=r4, fill=255)
+
+    art = Image.new("RGBA", (w4, h4), (trk_r, trk_g, trk_b, 255))
+    draw = ImageDraw.Draw(art)
+    ratio = max(0.0, min(1.0, float(fill_ratio)))
+    fill_w4 = 0
+    if level is not None and level > 0 and ratio > 0.0:
+        pct = max(0.0, min(100.0, float(level) * ratio))
+        if pct >= 100.0:
+            fill_w4 = w4
+        else:
+            fill_w4 = max(h4, round(w4 * pct / 100.0))
+            # Leave at least a visible rounded track cap when below 100 % so 95-99 %
+            # never pinches the remaining track into a 1 px stray dot.
+            if level < 100 and w4 - fill_w4 < max(scale * 2, r4):
+                fill_w4 = max(h4, w4 - max(scale * 2, r4))
+        fill_w4 = min(w4, fill_w4)
+        draw.rounded_rectangle(
+            (0, 0, fill_w4 - 1, h4 - 1),
+            radius=r4,
+            fill=(fil_r, fil_g, fil_b, 255),
+        )
+        # Soft charging flow highlight sweeping across the filled segment
+        if shimmer_phase is not None and kind == "charging" and fill_w4 > h4:
+            phase = float(shimmer_phase) % 1.0
+            band_w = max(h4 * 2, int(w4 * 0.24))
+            cx = int(-band_w + (fill_w4 + band_w * 2) * phase)
+            # Soft layered sheen so edges fade cleanly without stepping
+            for frac, alpha in ((1.0, 55), (0.62, 105), (0.30, 155)):
+                hw = max(scale, int(band_w * frac / 2))
+                sx0 = max(0, cx - hw)
+                sx1 = min(fill_w4 - 1, cx + hw)
+                if sx1 > sx0:
+                    sheen = Image.new("RGBA", (w4, h4), (0, 0, 0, 0))
+                    ImageDraw.Draw(sheen).rounded_rectangle(
+                        (sx0, 0, sx1, h4 - 1), radius=r4, fill=(255, 255, 255, alpha)
+                    )
+                    # Clip sheen to the filled pill
+                    fill_mask = Image.new("L", (w4, h4), 0)
+                    ImageDraw.Draw(fill_mask).rounded_rectangle(
+                        (0, 0, fill_w4 - 1, h4 - 1), radius=r4, fill=255
+                    )
+                    sheen_a = sheen.getchannel("A")
+                    clipped = Image.composite(sheen_a, Image.new("L", (w4, h4), 0), fill_mask)
+                    sheen.putalpha(clipped)
+                    art = Image.alpha_composite(art, sheen)
+                    draw = ImageDraw.Draw(art)
+
+    # Subtle low-battery threshold tick mark on the track (reference only)
+    if low_threshold is not None and 5 <= int(low_threshold) <= 50:
+        tx = round(w4 * int(low_threshold) / 100.0)
+        tick_col = (255, 255, 255, 110) if not light else (0, 0, 0, 75)
+        tick = Image.new("RGBA", (w4, h4), (0, 0, 0, 0))
+        ImageDraw.Draw(tick).rectangle((max(0, tx - 2), 0, min(w4 - 1, tx + 1), h4 - 1), fill=tick_col)
+        art = Image.alpha_composite(art, tick)
+
+    art.putalpha(mask)
+    small = art.resize((w, h), Image.Resampling.BOX)
+    return _composite_rgba_over_key(small, light)
+
+
+def render_sparkline_image(width: int, height: int,
+                           points: Sequence[Tuple[float, int, int]],
+                           kind: str, light: bool):
+    """Render a clean 4x supersampled battery trend sparkline on a rounded card strip.
+
+    `points`: sequence of (timestamp, level 0..100, charging 0/1) sorted by time.
+    Uses focused semantic colour for the data curve and soft area wash underneath
+    so recent drain/charge rhythm reads at a glance without clutter.
+    """
+    from PIL import Image, ImageDraw
+    w = max(24, int(width))
+    h = max(16, int(height))
+    scale = 4
+    w4, h4 = w * scale, h * scale
+    rad4 = 6 * scale
+
+    p = PALETTE[light]
+    _ta, tr, tg, tb = parse_argb(p["tint"])
+    base = (tr, tg, tb)
+    bg_hex = over("#0A000000" if light else "#10FFFFFF", base)
+    _, br, bg_g, bb = parse_argb(bg_hex)
+    grid_col = (0, 0, 0, 22) if light else (255, 255, 255, 26)
+    _, line_r, line_g, line_b = parse_argb(bar_colour(kind, light))
+    _, chg_r, chg_g, chg_b = parse_argb(bar_colour("charging", light))
+
+    mask = Image.new("L", (w4, h4), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w4 - 1, h4 - 1), radius=rad4, fill=255)
+    art = Image.new("RGBA", (w4, h4), (br, bg_g, bb, 255))
+    d = ImageDraw.Draw(art)
+
+    pad_x = 6 * scale
+    pad_t = 5 * scale
+    pad_b = 5 * scale
+    plot_w = max(scale * 4, w4 - pad_x * 2)
+    plot_h = max(scale * 4, h4 - pad_t - pad_b)
+
+    # Subtle 50% reference line
+    mid_y = pad_t + plot_h // 2
+    d.line((pad_x, mid_y, w4 - pad_x, mid_y), fill=grid_col, width=max(1, scale // 2))
+
+    clean = [(float(pt[0]), max(0, min(100, int(pt[1]))), int(bool(pt[2])))
+             for pt in points if len(pt) >= 3]
+    if len(clean) >= 2:
+        t0, t1 = clean[0][0], clean[-1][0]
+        span = max(1.0, t1 - t0)
+        # Keep dynamic vertical headroom while never exaggerating 1% noise
+        lvls = [pt[1] for pt in clean]
+        lo = min(lvls)
+        hi = max(lvls)
+        if hi - lo < 18:
+            mid = (hi + lo) / 2.0
+            lo = max(0.0, mid - 12.0)
+            hi = min(100.0, mid + 12.0)
+            if hi - lo < 20.0:
+                lo = max(0.0, hi - 20.0) if hi >= 20.0 else 0.0
+                hi = min(100.0, lo + 20.0)
+        else:
+            pad_v = max(3.0, (hi - lo) * 0.12)
+            lo = max(0.0, lo - pad_v)
+            hi = min(100.0, hi + pad_v)
+        vspan = max(1.0, hi - lo)
+
+        coords = []
+        for ts, lvl, chg in clean:
+            x = pad_x + (ts - t0) / span * plot_w
+            y = pad_t + (1.0 - (lvl - lo) / vspan) * plot_h
+            coords.append((x, y, chg))
+
+        # Soft area wash underneath the curve
+        fill_layer = Image.new("RGBA", (w4, h4), (0, 0, 0, 0))
+        fd = ImageDraw.Draw(fill_layer)
+        poly = [(coords[0][0], pad_t + plot_h)] + [(x, y) for x, y, _ in coords] + [(coords[-1][0], pad_t + plot_h)]
+        fd.polygon(poly, fill=(line_r, line_g, line_b, 38 if not light else 30))
+        art = Image.alpha_composite(art, fill_layer)
+        d = ImageDraw.Draw(art)
+
+        # Crisp segmented trend curve (charging segments highlighted in green)
+        lw = max(2, round(1.8 * scale))
+        for (x0, y0, _c0), (x1, y1, c1) in zip(coords, coords[1:]):
+            seg_col = (chg_r, chg_g, chg_b, 255) if c1 else (line_r, line_g, line_b, 255)
+            d.line((x0, y0, x1, y1), fill=seg_col, width=lw)
+
+        # Focused current-value dot at the rightmost point
+        lx, ly, lc = coords[-1]
+        dot_col = (chg_r, chg_g, chg_b, 255) if lc else (line_r, line_g, line_b, 255)
+        dr = round(2.6 * scale)
+        halo_r = round(4.4 * scale)
+        halo_layer = Image.new("RGBA", (w4, h4), (0, 0, 0, 0))
+        ImageDraw.Draw(halo_layer).ellipse(
+            (lx - halo_r, ly - halo_r, lx + halo_r, ly + halo_r),
+            fill=(dot_col[0], dot_col[1], dot_col[2], 70),
+        )
+        art = Image.alpha_composite(art, halo_layer)
+        d = ImageDraw.Draw(art)
+        d.ellipse((lx - dr, ly - dr, lx + dr, ly + dr), fill=dot_col)
+
+    art.putalpha(mask)
+    small = art.resize((w, h), Image.Resampling.BOX)
+    return _composite_rgba_over_key(small, light)
 
 
 def wrap(text: str, width: int, measure) -> List[str]:
@@ -629,18 +819,29 @@ class _Style:
             self.font = tk_font.nametofont("TkDefaultFont").copy()
             self.font.configure(size=-self.px(TEXT_PX))
             self.title_font = tk_font.nametofont("TkDefaultFont").copy()
-            self.title_font.configure(size=-self.px(TEXT_PX), weight="bold")
+            self.title_font.configure(size=-self.px(TEXT_PX + 1), weight="bold")
+            self.metric_font = tk_font.nametofont("TkDefaultFont").copy()
+            self.metric_font.configure(size=-self.px(24), weight="bold")
+            self.unit_font = tk_font.nametofont("TkDefaultFont").copy()
+            self.unit_font.configure(size=-self.px(12), weight="bold")
+            self.caption_font = tk_font.nametofont("TkDefaultFont").copy()
+            self.caption_font.configure(size=-max(1, self.px(11)))
             self.section_font = tk_font.nametofont("TkDefaultFont").copy()
             self.section_font.configure(size=-max(1, self.px(TEXT_PX - 2)), weight="bold")
         else:
             self.font = tk_font.Font(root, family=text, size=-self.px(TEXT_PX))
-            self.title_font = tk_font.Font(root, family=text, size=-self.px(TEXT_PX), weight="bold")
+            self.title_font = tk_font.Font(root, family=text, size=-self.px(TEXT_PX + 1), weight="bold")
+            self.metric_font = tk_font.Font(root, family=text, size=-self.px(24), weight="bold")
+            self.unit_font = tk_font.Font(root, family=text, size=-self.px(12), weight="bold")
+            self.caption_font = tk_font.Font(root, family=text, size=-max(1, self.px(11)))
             self.section_font = tk_font.Font(root, family=text, size=-max(1, self.px(TEXT_PX - 2)), weight="bold")
         glyph_family = self.icon_family or self.font.actual("family")
         self.check_font = tk_font.Font(root, family=glyph_family, size=-self.px(CHECK_PX))
         self.chevron_font = tk_font.Font(root, family=glyph_family, size=-self.px(CHEVRON_PX))
         self.button_font = tk_font.Font(root, family=glyph_family, size=-self.px(BUTTON_PX))
         self.line = self.font.metrics("linespace")
+        self.metric_line = self.metric_font.metrics("linespace")
+        self.caption_line = self.caption_font.metrics("linespace")
         self.colours = colours(light)
         self.light = light
 
@@ -656,7 +857,9 @@ class _Row:
         self.title = ""             # a header: its title and detail ...
         self.detail = ""
         self.lines: List[Tuple[str, bool]] = []   # ... wrapped: (text, is the detail)
-        self.bar: Optional[Tuple[Optional[int], str]] = None
+        self.metric: Optional[Tuple[str, str, str, str]] = None
+        self.bar: Optional[tuple] = None
+        self.sparkline: Optional[Tuple[Sequence[Tuple[float, int, int]], str, str]] = None
         self.peers: List[Tuple[str, str, str]] = []
         self.edit = None            # a header's pencil button: its action
         self.checked: Optional[bool] = None
@@ -714,8 +917,12 @@ def build_rows(menu) -> List[_Row]:
             row.edit = it.edit
             try:
                 row.title, row.detail = it.title(), it.detail()
+                if it.metric is not None:
+                    row.metric = it.metric()
                 if it.bar is not None:
                     row.bar = it.bar()
+                if it.sparkline is not None:
+                    row.sparkline = it.sparkline()
                 if it.peers is not None:
                     row.peers = list(it.peers() or ())
             except Exception as e:
@@ -725,6 +932,22 @@ def build_rows(menu) -> List[_Row]:
             continue
         _append_item_row(rows, it)
     return rows
+
+
+def _strip_leading_metric(detail: str, metric: Optional[Tuple[str, str, str, str]]) -> str:
+    """When the header displays a large headline percentage (e.g. '86%'), strip the
+    redundant leading '86%,' / '86%，' prefix from the secondary detail line so the
+    card stays crisp without changing HeaderItem.detail() or classic menu text."""
+    if not detail or metric is None:
+        return detail
+    m_val, m_unit = metric[0], metric[1]
+    prefix = f"{m_val}{m_unit}"
+    if not prefix or not detail.startswith(prefix):
+        return detail
+    rest = detail[len(prefix):]
+    if rest and rest[0].isdigit():
+        return detail
+    return rest.lstrip(" ,，;；·")
 
 
 def layout(rows: List[_Row], style: _Style, measure_text, measure_glyph) -> Tuple[int, int]:
@@ -758,8 +981,9 @@ def layout(rows: List[_Row], style: _Style, measure_text, measure_glyph) -> Tupl
         elif row.kind == "header":
             title_w = header_w - (px(EDIT_GAP) + px(BUTTON_W) if row.edit is not None else 0)
             row.lines = [(t, False) for t in wrap(row.title, title_w, measure_text)]
-            if row.detail:
-                row.lines += [(t, True) for t in wrap(row.detail, header_w, measure_text)]
+            shown_detail = _strip_leading_metric(row.detail, row.metric)
+            if shown_detail:
+                row.lines += [(t, True) for t in wrap(shown_detail, header_w, measure_text)]
             row.h = header_height(row, style)
         else:
             row.h = counter_h if row.kind == "counter" else item_h
@@ -775,12 +999,19 @@ def header_text_width(width: int, style: _Style) -> int:
 
 
 def header_height(row: _Row, style: _Style) -> int:
-    """Padding, the lines (a small gap before the detail), optional bar/peers and a separator below."""
+    """Padding, the lines (a small gap before the detail), optional metric/bar/sparkline/peers
+    and a separator below."""
     px = style.px
     gap = px(HEADER_LINE_GAP) if any(d for _t, d in row.lines) and len(row.lines) > 1 else 0
     extra = 0
+    if row.metric is not None:
+        m_line = getattr(style, "metric_line", round(style.line * 1.65))
+        extra += px(METRIC_GAP) + m_line + px(METRIC_GAP)
     if row.bar is not None:
         extra += px(BAR_GAP) + px(BAR_H)
+    if row.sparkline is not None:
+        c_line = getattr(style, "caption_line", max(1, round(style.line * 0.8)))
+        extra += px(SPARK_GAP) + c_line + px(3) + px(SPARK_H)
     if row.peers:
         extra += px(BAR_GAP) + len(row.peers) * style.line + max(0, len(row.peers) - 1) * px(PEER_GAP)
     return (px(HEADER_PAD_T) + style.line * len(row.lines) + gap + extra + px(HEADER_PAD_B)
@@ -788,12 +1019,19 @@ def header_height(row: _Row, style: _Style) -> int:
 
 
 def header_line_tops(row: _Row, style: _Style) -> List[int]:
-    """The top of each of a header's lines, in panel coordinates."""
+    """The top of each of a header's lines, in panel coordinates.
+
+    When a headline `metric` is present, it sits between the title lines and
+    the secondary detail lines so the large percentage immediately anchors the card.
+    """
     px = style.px
     y, tops, seen_detail = row.y + px(HEADER_PAD_T), [], False
     for _text, is_detail in row.lines:
         if is_detail and not seen_detail:
             seen_detail = True
+            if row.metric is not None:
+                m_line = getattr(style, "metric_line", round(style.line * 1.65))
+                y += px(METRIC_GAP) + m_line + px(METRIC_GAP)
             if tops:
                 y += px(HEADER_LINE_GAP)
         tops.append(y)
@@ -988,6 +1226,7 @@ class FlyoutHost:
         # the size is known before the window exists: layout() measured every row
         x, y = place_menu(cx, cy, panel.w, panel.h, work, taskbar, scale)
         panel.work = work
+        panel._slide = entrance_offset(taskbar, work, scale)
         panel.open(x, y)
         self.panels.append(panel)
         self._was_down = self._w.buttons_down() if self._w else False
@@ -1002,6 +1241,7 @@ class FlyoutHost:
         self._poll_id = self._root.after(POLL_MS, self._poll)
 
     def close(self) -> None:
+        had_panels = bool(self.panels)
         self._cancel_timer()
         if self._poll_id is not None:
             try:
@@ -1012,6 +1252,13 @@ class FlyoutHost:
         for p in reversed(self.panels):
             p.destroy()
         self.panels = []
+        if had_panels:
+            cb = getattr(self, "on_close", None)
+            if callable(cb):
+                try:
+                    cb()
+                except Exception:
+                    pass
 
     def _close_after(self, panel: "_Panel") -> None:
         """Close the submenus below `panel`."""
@@ -1039,6 +1286,8 @@ class FlyoutHost:
         x, y = place_submenu(panel.x, panel.x + panel.w, item_top, child.w, child.h,
                              panel.work, panel.style.scale)
         child.work = panel.work
+        sd = max(1, round(SUB_SLIDE_PX * panel.style.scale))
+        child._slide = (-sd if x >= panel.x else sd, 0)
         panel.child_row = index
         child.open(x, y)
         self.panels.append(child)
@@ -1234,7 +1483,18 @@ class _Panel:
         self._overlay_hwnd = 0
         self._hwnds: List[int] = []
         self._overlay_geo = None
+        self._glide_id = None
+        self._glide_from = None
+        self._glide_to = None
+        self._glide_start = 0.0
+        self._slide: Tuple[int, int] = (0, 0)
         self._fade_start = 0.0
+        self._bar_anim_id = None
+        self._bar_anim_start = 0.0
+        self._bar_item = None
+        self._bar_spec = None
+        self._bar_cache: dict = {}
+        self._spark_cache: dict = {}
         self._images: list = []
 
     def _glyph_font(self, g: str):
@@ -1256,7 +1516,9 @@ class _Panel:
     def open(self, x: int, y: int) -> None:
         tk, c = self.host._tk, self.style.colours
         self.x, self.y = x, y
-        geo = f"{self.w}x{self.h}+{x}+{y}"
+        sdx, sdy = getattr(self, "_slide", (0, 0))
+        sx, sy = x + sdx, y + sdy
+        geo = f"{self.w}x{self.h}+{sx}+{sy}"
         # the catcher first, the panel over it, the highlight over the panel. Only
         # Windows needs the catcher: elsewhere the colour key is not transparent
         if sys.platform == "win32":
@@ -1276,14 +1538,18 @@ class _Panel:
         self.overlay.geometry(f"1x1+{x}+{y}")
         self.ocanvas = tk.Canvas(self.overlay, bg=OVERLAY_KEY, highlightthickness=0, bd=0)
         self.ocanvas.pack(fill="both", expand=True)
+        now = time.perf_counter()
+        self._fade_start = now
+        self._bar_anim_start = now
         self.draw()
         for t in (self.catcher, self.win, self.overlay):
             if t is not None:
                 t.deiconify()
         self.win.update_idletasks()
         self._decorate()
-        self._fade_start = time.perf_counter()
         self._fade()
+        if self._bar_spec is not None:
+            self._schedule_bar_anim()
 
     def _decorate(self) -> None:
         """Acrylic, rounded corners and the dark frame (Windows only)."""
@@ -1313,20 +1579,102 @@ class _Panel:
     def _fade(self) -> None:
         if self.win is None:
             return
-        k = min(1.0, (time.perf_counter() - self._fade_start) * 1000 / FADE_MS)
+        t = min(1.0, (time.perf_counter() - self._fade_start) * 1000 / FADE_MS)
+        e = ease_out_cubic(t)
+        sdx, sdy = getattr(self, "_slide", (0, 0))
+        cx = self.x + round(sdx * (1.0 - e))
+        cy = self.y + round(sdy * (1.0 - e))
         try:
-            self.win.attributes("-alpha", k)
+            if sdx or sdy:
+                geo = f"{self.w}x{self.h}+{cx}+{cy}"
+                self.win.geometry(geo)
+                if self.catcher is not None:
+                    self.catcher.geometry(geo)
+            self.win.attributes("-alpha", e)
         except Exception:
             return
-        if k < 1.0:
-            self.win.after(15, self._fade)
+        if t < 1.0:
+            self.win.after(12, self._fade)
         else:
             self.update_highlight()
+
+    def _schedule_bar_anim(self) -> None:
+        if self.win is None or self._bar_spec is None:
+            return
+        self._cancel_bar_anim()
+        try:
+            self._bar_anim_id = self.win.after(16, self._tick_bar_anim)
+        except Exception:
+            self._bar_anim_id = None
+
+    def _cancel_bar_anim(self) -> None:
+        if self._bar_anim_id is not None and self.win is not None:
+            try:
+                self.win.after_cancel(self._bar_anim_id)
+            except Exception:
+                pass
+        self._bar_anim_id = None
+
+    def _tick_bar_anim(self) -> None:
+        self._bar_anim_id = None
+        if self.win is None or self.canvas is None or self._bar_spec is None or self._bar_item is None:
+            return
+        bw, bh, lvl, b_kind, low_thr = self._bar_spec
+        elapsed_ms = (time.perf_counter() - self._bar_anim_start) * 1000.0
+        reveal_t = min(1.0, elapsed_ms / BAR_ANIM_MS)
+        fill_ratio = ease_out_cubic(reveal_t)
+        charging = b_kind == "charging" and lvl is not None and lvl > 0
+        shimmer = None
+        if charging and reveal_t >= 1.0:
+            step = int(((elapsed_ms - BAR_ANIM_MS) % SHIMMER_PERIOD_MS) / SHIMMER_PERIOD_MS * SHIMMER_STEPS)
+            shimmer = step / SHIMMER_STEPS
+        photo = self._bar_photo(bw, bh, lvl, b_kind, low_thr, fill_ratio, shimmer)
+        if photo is not None:
+            try:
+                self.canvas.itemconfigure(self._bar_item, image=photo)
+            except Exception:
+                return
+        if reveal_t < 1.0:
+            self._bar_anim_id = self.win.after(16, self._tick_bar_anim)
+        elif charging:
+            self._bar_anim_id = self.win.after(max(45, SHIMMER_PERIOD_MS // SHIMMER_STEPS), self._tick_bar_anim)
+
+    def _bar_photo(self, bw: int, bh: int, lvl: Optional[int], b_kind: str,
+                   low_thr: Optional[int], fill_ratio: float, shimmer: Optional[float]):
+        ratio_bucket = round(fill_ratio, 2)
+        shimmer_bucket = None if shimmer is None else round(shimmer * SHIMMER_STEPS)
+        key = (bw, bh, lvl, b_kind, self.style.light, low_thr, ratio_bucket, shimmer_bucket)
+        photo = self._bar_cache.get(key)
+        if photo is None:
+            try:
+                from PIL import ImageTk
+                pil_bar = render_bar_image(
+                    bw, bh, lvl, b_kind, self.style.light,
+                    fill_ratio=fill_ratio, shimmer_phase=shimmer, low_threshold=low_thr,
+                )
+                photo = ImageTk.PhotoImage(pil_bar, master=self.win)
+                # Keep cache bounded to avoid memory buildup across long charging sessions
+                if len(self._bar_cache) > 40:
+                    self._bar_cache.clear()
+                self._bar_cache[key] = photo
+            except Exception:
+                return None
+        return photo
 
     def hwnds(self) -> List[int]:
         return self._hwnds
 
     def destroy(self) -> None:
+        self._cancel_bar_anim()
+        if self._glide_id is not None and self.win is not None:
+            try:
+                self.win.after_cancel(self._glide_id)
+            except Exception:
+                pass
+            self._glide_id = None
+        self._bar_cache.clear()
+        self._spark_cache.clear()
+        self._images.clear()
         for t in (self.overlay, self.win, self.catcher):
             if t is not None:
                 try:
@@ -1360,40 +1708,105 @@ class _Panel:
                 continue
             if row.kind == "header":
                 tops = header_line_tops(row, st)
-                t_font = getattr(st, "title_font", st.font) if row.bar is not None else st.font
+                t_font = getattr(st, "title_font", st.font) if (row.bar is not None or row.metric is not None) else st.font
+                title_bottom = row.y + px(HEADER_PAD_T)
                 for (text, is_detail), top in zip(row.lines, tops):
                     cv.create_text(x_text, top, text=text, font=st.font if is_detail else t_font,
                                    fill=c["muted"] if is_detail else c["text"], anchor="nw")
-                cur_y = (tops[-1] + st.line) if tops else (row.y + px(HEADER_PAD_T))
+                    if not is_detail:
+                        title_bottom = top + st.line
+                # Focused headline percentage + unit + transport/state badge (P-0002 / P-0006)
+                if row.metric is not None:
+                    m_val, m_unit, m_kind, m_tag = row.metric
+                    m_top = title_bottom + px(METRIC_GAP)
+                    m_font = getattr(st, "metric_font", t_font)
+                    u_font = getattr(st, "unit_font", st.font)
+                    c_font = getattr(st, "caption_font", st.font)
+                    m_line = getattr(st, "metric_line", round(st.line * 1.65))
+                    val_col = bar_colour(m_kind, st.light) if m_kind != "normal" else c["text"]
+                    cv.create_text(x_text, m_top, text=m_val, font=m_font, fill=val_col, anchor="nw")
+                    if m_unit:
+                        vw = m_font.measure(m_val)
+                        # Align unit near the lower baseline of the bold numeral
+                        cv.create_text(x_text + vw + px(2), m_top + m_line - st.line + px(1),
+                                       text=m_unit, font=u_font, fill=c["muted"], anchor="nw")
+                    if m_tag:
+                        cv.create_text(x_right, m_top + m_line - getattr(st, "caption_line", st.line),
+                                       text=m_tag, font=c_font,
+                                       fill=bar_colour(m_kind, st.light) if m_kind in ("charging", "critical", "low") else c["muted"],
+                                       anchor="ne")
+                cur_y = (tops[-1] + st.line) if tops else title_bottom
+                if row.metric is not None and not any(d for _t, d in row.lines):
+                    cur_y = title_bottom + px(METRIC_GAP) + getattr(st, "metric_line", round(st.line * 1.65)) + px(METRIC_GAP)
                 if row.bar is not None:
-                    lvl, b_kind = row.bar
+                    if len(row.bar) >= 3:
+                        lvl, b_kind, low_thr = row.bar[0], row.bar[1], row.bar[2]
+                    else:
+                        lvl, b_kind, low_thr = row.bar[0], row.bar[1], None
                     cur_y += px(BAR_GAP)
                     bh = max(2, px(BAR_H))
-                    bar_right = x_right - px(4)
+                    bar_right = x_right - px(2)
                     bw = max(bh * 2, bar_right - x_text)
-                    try:
-                        from PIL import ImageTk
-                        pil_bar = render_bar_image(bw, bh, lvl, b_kind, st.light)
-                        photo = ImageTk.PhotoImage(pil_bar, master=self.win)
+                    self._bar_spec = (bw, bh, lvl, b_kind, low_thr)
+                    elapsed_ms = (time.perf_counter() - self._bar_anim_start) * 1000.0 if self._bar_anim_start else BAR_ANIM_MS
+                    fill_ratio = ease_out_cubic(min(1.0, elapsed_ms / BAR_ANIM_MS))
+                    photo = self._bar_photo(bw, bh, lvl, b_kind, low_thr, fill_ratio, None)
+                    if photo is not None:
                         self._images.append(photo)
-                        cv.create_image(x_text, cur_y, image=photo, anchor="nw")
-                    except Exception:
+                        self._bar_item = cv.create_image(x_text, cur_y, image=photo, anchor="nw")
+                    else:
+                        self._bar_item = None
                         rounded_rect(cv, x_text, cur_y, x_text + bw, cur_y + bh, bh // 2, c["separator"])
                     cur_y += bh
+                else:
+                    self._bar_spec = None
+                    self._bar_item = None
+                if row.sparkline is not None:
+                    sp_pts, sp_kind, sp_cap = row.sparkline
+                    cur_y += px(SPARK_GAP)
+                    c_font = getattr(st, "caption_font", st.font)
+                    c_line = getattr(st, "caption_line", max(1, round(st.line * 0.8)))
+                    if sp_cap:
+                        cv.create_text(x_right, cur_y, text=sp_cap, font=c_font,
+                                       fill=c["muted"], anchor="ne")
+                    cur_y += c_line + px(3)
+                    sw = max(px(80), x_right - x_text)
+                    sh = max(16, px(SPARK_H))
+                    sp_key = (sw, sh, tuple(sp_pts), sp_kind, st.light)
+                    sp_photo = self._spark_cache.get(sp_key)
+                    if sp_photo is None:
+                        try:
+                            from PIL import ImageTk
+                            pil_sp = render_sparkline_image(sw, sh, sp_pts, sp_kind, st.light)
+                            sp_photo = ImageTk.PhotoImage(pil_sp, master=self.win)
+                            self._spark_cache.clear()
+                            self._spark_cache[sp_key] = sp_photo
+                        except Exception:
+                            sp_photo = None
+                    if sp_photo is not None:
+                        self._images.append(sp_photo)
+                        cv.create_image(x_text, cur_y, image=sp_photo, anchor="nw")
+                    cur_y += sh
                 if row.peers:
                     cur_y += px(BAR_GAP)
+                    dot_d = max(4, px(6))
+                    dot_gap = px(6)
                     for p_name, p_val, p_kind in row.peers:
+                        p_col = bar_colour(p_kind, st.light)
                         val_w = st.font.measure(p_val) + px(10)
-                        max_nw = max(px(40), (x_right - x_text) - val_w)
+                        max_nw = max(px(40), (x_right - x_text - dot_d - dot_gap) - val_w)
                         shown = p_name
                         if st.font.measure(shown) > max_nw:
                             while len(shown) > 1 and st.font.measure(shown + "…") > max_nw:
                                 shown = shown[:-1]
                             shown += "…"
-                        cv.create_text(x_text, cur_y, text=shown, font=st.font,
+                        cy = cur_y + st.line // 2
+                        cv.create_oval(x_text, cy - dot_d // 2, x_text + dot_d, cy + dot_d // 2,
+                                       outline="", fill=p_col)
+                        cv.create_text(x_text + dot_d + dot_gap, cur_y, text=shown, font=st.font,
                                        fill=c["muted"], anchor="nw")
                         cv.create_text(x_right, cur_y, text=p_val, font=st.font,
-                                       fill=bar_colour(p_kind, st.light), anchor="ne")
+                                       fill=p_col, anchor="ne")
                         cur_y += st.line + px(PEER_GAP)
                 if row.edit is not None:
                     x0, y0, x1, y1 = edit_box(row, self.w, st)
@@ -1518,6 +1931,40 @@ class _Panel:
         return (px(ITEM_MARGIN_X), row.y + px(ITEM_MARGIN_Y),
                 self.w - px(ITEM_MARGIN_X), row.y + row.h - px(ITEM_MARGIN_Y))
 
+    def _apply_overlay_geo(self, geo: Tuple[int, int, int, int]) -> None:
+        ov = self.overlay
+        if ov is None:
+            return
+        w, h, gx, gy = geo
+        c = self.style.colours
+        prev = self._overlay_geo
+        ov.geometry(f"{w}x{h}+{gx}+{gy}")
+        if prev is None or prev[0] != w or prev[1] != h:
+            self.ocanvas.configure(width=w, height=h)
+            self.ocanvas.delete("all")
+            rounded_rect(self.ocanvas, 0, 0, w, h, self.style.px(HOVER_RADIUS), c["hover"])
+        self._overlay_geo = geo
+        # Tk moves the window later, when idle; raising it before that would
+        # make Tk keep the old position
+        ov.update_idletasks()
+
+    def _tick_glide(self) -> None:
+        self._glide_id = None
+        if self.win is None or self.overlay is None or self._glide_from is None or self._glide_to is None:
+            return
+        t = min(1.0, (time.perf_counter() - self._glide_start) * 1000.0 / HOVER_GLIDE_MS)
+        e = ease_out_cubic(t)
+        f, g = self._glide_from, self._glide_to
+        cur = tuple(round(a + (b - a) * e) for a, b in zip(f, g))
+        try:
+            self._apply_overlay_geo(cur)  # type: ignore[arg-type]
+            self._raise_overlay()
+            self.overlay.attributes("-alpha", self.style.colours["hover_alpha"])
+        except Exception:
+            return
+        if t < 1.0:
+            self._glide_id = self.win.after(12, self._tick_glide)
+
     def update_highlight(self) -> None:
         ov = self.overlay
         if ov is None:
@@ -1526,20 +1973,32 @@ class _Panel:
         c = self.style.colours
         try:
             if box is None or self._fade_running():
+                if getattr(self, "_glide_id", None) is not None and getattr(self, "win", None) is not None:
+                    try:
+                        self.win.after_cancel(self._glide_id)
+                    except Exception:
+                        pass
+                    self._glide_id = None
                 ov.attributes("-alpha", 0.0)
                 return
             x0, y0, x1, y1 = box
             w, h = x1 - x0, y1 - y0
             geo = (w, h, self.x + x0, self.y + y0)
             if geo != self._overlay_geo:
-                ov.geometry(f"{w}x{h}+{geo[2]}+{geo[3]}")
-                self.ocanvas.configure(width=w, height=h)
-                self.ocanvas.delete("all")
-                rounded_rect(self.ocanvas, 0, 0, w, h, self.style.px(HOVER_RADIUS), c["hover"])
-                self._overlay_geo = geo
-                # Tk moves the window later, when idle; raising it before that would
-                # make Tk keep the old position
-                ov.update_idletasks()
+                # Smoothly glide between rows on real live windows; snap immediately on first
+                # reveal or in headless unit tests where `self.win` is None.
+                if self._overlay_geo is not None and getattr(self, "win", None) is not None and hasattr(self.win, "after"):
+                    if getattr(self, "_glide_id", None) is not None:
+                        try:
+                            self.win.after_cancel(self._glide_id)
+                        except Exception:
+                            pass
+                    self._glide_from = self._overlay_geo
+                    self._glide_to = geo
+                    self._glide_start = time.perf_counter()
+                    self._tick_glide()
+                    return
+                self._apply_overlay_geo(geo)
             self._raise_overlay()
             ov.attributes("-alpha", c["hover_alpha"])
         except Exception:

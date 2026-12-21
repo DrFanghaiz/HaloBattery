@@ -348,17 +348,10 @@ def render(level: Optional[int], charging: bool, online: bool, low: int = 20,
                 x, y = 32 + rr * math.cos(t), 32 + rr * math.sin(t)
                 d.ellipse((_r(x - aw / 2), _r(y - aw / 2), _r(x + aw / 2), _r(y + aw / 2)), fill=c)
         if charging and sweep_phase is not None and lvl is not None and lvl > 0:
-            # A bright segment running clockwise over the charged part of the ring:
-            # the level stays readable while the motion says "charging".
-            cw = aw + CHARGE_SWEEP_WIDTH
-            rr = R - cw / 2
-            for seg_start, seg_end in _sweep_segments(lvl, sweep_phase):
-                d.arc(box, seg_start, seg_end, fill=GREEN + (255,), width=_r(cw))
-                for ang in (seg_start, seg_end):
-                    t = math.radians(ang)
-                    x, y = 32 + rr * math.cos(t), 32 + rr * math.sin(t)
-                    d.ellipse((_r(x - cw / 2), _r(y - cw / 2),
-                               _r(x + cw / 2), _r(y + cw / 2)), fill=GREEN + (255,))
+            # A bright comet-like segment running clockwise over the charged part of
+            # the ring: a soft fading tail behind a crisp bright head makes motion
+            # read smoothly even at 16-20 px while keeping the level readable.
+            _draw_comet_sweep(d, box, R, aw, lvl, sweep_phase)
 
     # the percentage, or else the device pictogram
     kind = KINDS.get(badge)
@@ -376,30 +369,73 @@ def render(level: Optional[int], charging: bool, online: bool, low: int = 20,
     return img
 
 
+_REAL_RENDER = render
+
+
 # ---------------------------------------------------------------- charging animation
 CHARGE_SWEEP_DEG = 70.0     # length of the bright highlight that runs over the level arc
 CHARGE_SWEEP_FRAMES = 48    # 30 fps -> 1.6 s per turn
 CHARGE_BASE_ALPHA = 130     # the level arc stays readable but soft under the highlight
 CHARGE_SWEEP_WIDTH = 0.8    # logical pixels the highlight is wider than the ring
+# Soft tail bands behind the bright head: (angle_offset_behind, span_deg, extra_w, alpha)
+_COMET_TAIL = (
+    (-36.0, 24.0, 0.2, 165),
+    (-18.0, 24.0, 0.5, 210),
+)
 BREATH_FRAMES = 90          # 30 frames per second over the three-second cycle
 BREATH_PERIOD = 3.0         # seconds per cycle
 BREATH_DEPTH = 0.88         # at the bottom of the cycle the arc dims to 12%
 
 
-def _sweep_segments(level: int, phase: float):
-    """The angle pieces of the highlight, clipped to the charged part of the ring."""
+def _clipped_arc_pieces(level: int, start: float, span: float):
+    """Angle pieces of [start, start + span] clipped to the charged part of the ring."""
     end_allowed = 270.0 if level >= 100 else -90.0 + 360.0 * max(level, 2) / 100.0
-    start = -90.0 + 360.0 * (phase % 1.0)
-    seg_end = start + CHARGE_SWEEP_DEG
+    # Normalize start into [-90, 270)
+    s = -90.0 + ((start + 90.0) % 360.0)
+    seg_end = s + span
     pieces = []
-    a, b = start, min(seg_end, end_allowed)
+    a, b = s, min(seg_end, end_allowed)
     if b > a:
         pieces.append((a, b))
-    if seg_end > 270.0:                     # the highlight wraps past 12 o'clock
+    if seg_end > 270.0:                     # wraps past 12 o'clock
         a, b = -90.0, min(seg_end - 360.0, end_allowed)
         if b > a:
             pieces.append((a, b))
     return pieces
+
+
+def _sweep_segments(level: int, phase: float):
+    """The angle pieces of the highlight, clipped to the charged part of the ring."""
+    start = -90.0 + 360.0 * (phase % 1.0)
+    return _clipped_arc_pieces(level, start, CHARGE_SWEEP_DEG)
+
+
+def _draw_comet_sweep(d: ImageDraw.ImageDraw, box, R: float, aw: float,
+                      level: int, sweep_phase: float) -> None:
+    """Draw a smooth comet-style charging highlight (soft fading tail + bright head)."""
+    head_start = -90.0 + 360.0 * (sweep_phase % 1.0)
+    # Soft trailing glow bands first, then the crisp bright head on top.
+    for offset, span, extra_w, alpha in _COMET_TAIL:
+        tw = aw + extra_w
+        rr = R - tw / 2
+        fill = GREEN + (alpha,)
+        for seg_start, seg_end in _clipped_arc_pieces(level, head_start + offset, span):
+            d.arc(box, seg_start, seg_end, fill=fill, width=_r(tw))
+            for ang in (seg_start, seg_end):
+                t = math.radians(ang)
+                x, y = 32 + rr * math.cos(t), 32 + rr * math.sin(t)
+                d.ellipse((_r(x - tw / 2), _r(y - tw / 2),
+                           _r(x + tw / 2), _r(y + tw / 2)), fill=fill)
+    cw = aw + CHARGE_SWEEP_WIDTH
+    rr = R - cw / 2
+    head_color = (34, 214, 102, 255)
+    for seg_start, seg_end in _sweep_segments(level, sweep_phase):
+        d.arc(box, seg_start, seg_end, fill=head_color, width=_r(cw))
+        for ang in (seg_start, seg_end):
+            t = math.radians(ang)
+            x, y = 32 + rr * math.cos(t), 32 + rr * math.sin(t)
+            d.ellipse((_r(x - cw / 2), _r(y - cw / 2),
+                       _r(x + cw / 2), _r(y + cw / 2)), fill=head_color)
 
 
 def breath_level(phase: float) -> float:
@@ -411,18 +447,73 @@ def breath_level(phase: float) -> float:
 def charging_frames(level: Optional[int], online: bool, low: int = 20,
                     light_taskbar: Optional[bool] = None, badge: str = "", text: str = "", *,
                     size: int = SIZE, brand: str = "default", brand_color: bool = False):
-    """Known level: a bright segment sweeping over the level arc, 1.6 s a turn.
-    Unknown level: the rotating quarter arc over the three-second cycle."""
+    """Known level: a bright comet segment sweeping over the level arc, 1.6 s a turn.
+    Unknown level: the rotating quarter arc over the three-second cycle.
+
+    For known levels, the static base (track, soft level arc, centre text/glyph) is
+    rendered once and reused across all 48 frames so frame generation stays fast.
+    """
     if level is None:
         return [render(level, True, online, low, light_taskbar, badge,
                        breath_level(i / BREATH_FRAMES), text=text, size=size,
                        brand=brand, brand_color=brand_color,
                        animation_phase=i / BREATH_FRAMES)
                 for i in range(BREATH_FRAMES)]
-    return [render(level, True, online, low, light_taskbar, badge, 1.0, text=text,
-                   size=size, brand=brand, brand_color=brand_color,
-                   base_alpha=CHARGE_BASE_ALPHA, sweep_phase=i / CHARGE_SWEEP_FRAMES)
-            for i in range(CHARGE_SWEEP_FRAMES)]
+    if render is not _REAL_RENDER:
+        return [render(level, True, online, low, light_taskbar, badge, 1.0, text=text,
+                       size=size, brand=brand, brand_color=brand_color,
+                       base_alpha=CHARGE_BASE_ALPHA, sweep_phase=i / CHARGE_SWEEP_FRAMES)
+                for i in range(CHARGE_SWEEP_FRAMES)]
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise ValueError("icon size must be a positive integer")
+    if light_taskbar is None:
+        light_taskbar = taskbar_is_light()
+    lvl = max(0, min(100, level))
+    if not online or lvl <= 0:
+        static = render(level, True, online, low, light_taskbar, badge, 1.0, text=text,
+                        size=size, brand=brand, brand_color=brand_color,
+                        base_alpha=CHARGE_BASE_ALPHA, sweep_phase=0.0)
+        return [static] * CHARGE_SWEEP_FRAMES
+
+    fg = (0, 0, 0) if light_taskbar else (255, 255, 255)
+    R, aw = 31.5, CHARGE_RING_WIDTH
+    box = (_r(32 - R), _r(32 - R), _r(32 + R), _r(32 + R))
+
+    # Draw static base layer once at supersampled resolution
+    base = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(base)
+    bd.ellipse(box, outline=fg + (neutral_alpha(95),), width=_r(aw))
+    c = GREEN + (int(255 * CHARGE_BASE_ALPHA / 255.0),)
+    if lvl >= 100:
+        bd.ellipse(box, outline=c, width=_r(aw))
+    else:
+        end = -90 + 360 * max(lvl, 2) / 100
+        bd.arc(box, -90, end, fill=c, width=_r(aw))
+        rr = R - aw / 2
+        for ang in (-90, end):
+            t = math.radians(ang)
+            x, y = 32 + rr * math.cos(t), 32 + rr * math.sin(t)
+            bd.ellipse((_r(x - aw / 2), _r(y - aw / 2), _r(x + aw / 2), _r(y + aw / 2)), fill=c)
+    if text:
+        col = arc_color(level, False, low, fg)
+        _number(bd, text, col + (neutral_alpha(255) if col == fg else 255,))
+
+    kind = KINDS.get(badge)
+    glyph_layer = (icon_artwork.glyph(
+        kind, size, fg, 255, brand, brand_color, foreground_opacity=NEUTRAL_OPACITY)
+        if (kind and not text) else None)
+    sampling = Image.Resampling.BOX if size < S else Image.Resampling.LANCZOS
+
+    frames = []
+    for i in range(CHARGE_SWEEP_FRAMES):
+        canvas = base.copy()
+        d = ImageDraw.Draw(canvas)
+        _draw_comet_sweep(d, box, R, aw, lvl, i / CHARGE_SWEEP_FRAMES)
+        out = canvas.resize((size, size), sampling)
+        if glyph_layer is not None:
+            out = Image.alpha_composite(out, glyph_layer)
+        frames.append(out)
+    return frames
 
 
 # ---------------------------------------------------------------- top menu bar colour

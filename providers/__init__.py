@@ -1,63 +1,90 @@
+"""Lazy provider exports so disabled device modules are never imported at startup.
+
+Any `from providers import XxxProvider` or `providers.XxxProvider` resolves on
+demand through PEP 562 `__getattr__`, keeping startup fast and resident memory
+low when only a subset of providers is enabled.
+"""
+from importlib import import_module
+
 from .base import DeviceStatus, Provider  # noqa: F401
-from .aula import AulaProvider  # noqa: F401
-from .alienware import AlienwareProvider  # noqa: F401
-from .barracuda import BarracudaProvider  # noqa: F401
-from .barracuda_x import BarracudaXProvider  # noqa: F401
-from .audeze import AudezeProvider  # noqa: F401
-from .razer import RazerProvider  # noqa: F401
-from .wlmouse import WLmouseProvider  # noqa: F401
-from .mchose import MchoseProvider  # noqa: F401
-from .mchose_v9 import MchoseV9Provider  # noqa: F401
-from .bluetooth import BluetoothProvider  # noqa: F401
-from .xinput import XInputProvider  # noqa: F401
-from .logitech import LogitechProvider  # noqa: F401
-from .logitech_centurion import LogitechCenturionProvider  # noqa: F401
-from .steelseries import SteelSeriesProvider  # noqa: F401
-from .steelseries_elite import SteelSeriesEliteProvider  # noqa: F401
-from .jbl import JblProvider  # noqa: F401
-from .keychron import KeychronProvider  # noqa: F401
-from .pulsar import PulsarProvider  # noqa: F401
-from .dareu import DareuProvider  # noqa: F401
-from .hyperx import HyperXProvider  # noqa: F401
-from .hyperx_alpha2 import HyperXAlpha2Provider  # noqa: F401
-from .hyperx_cloud3 import HyperXCloud3Provider  # noqa: F401
-from .hyperx_cloud3s import HyperXCloud3SProvider  # noqa: F401
-from .playstation import PlayStationProvider  # noqa: F401
-from .eightbitdo import EightBitDoProvider  # noqa: F401
-from .nintendo import NintendoProvider  # noqa: F401
-from .ninjutso import NinjutsoProvider  # noqa: F401
-from .shield import ShieldProvider  # noqa: F401
-from .asus import AsusProvider  # noqa: F401
-from .glorious import GloriousProvider  # noqa: F401
-from .lamzu_sw import LamzuSinowealthProvider  # noqa: F401
-from .gwolves import GWolvesProvider  # noqa: F401
-from .lofree import LofreeProvider  # noqa: F401
-from .astro import AstroProvider  # noqa: F401
-from .corsair import CorsairProvider  # noqa: F401
-from .dji import DjiProvider  # noqa: F401
-from .lamzu import LamzuAtlantisProvider, LamzuProvider  # noqa: F401
-from .vaxee import VaxeeProvider  # noqa: F401
-from .am_infinity import AmInfinityProvider  # noqa: F401
-from .nzxt import NzxtProvider  # noqa: F401
-from .steam import SteamProvider  # noqa: F401
-from .inphic import InphicProvider  # noqa: F401
-from .irocks import IRocksProvider  # noqa: F401
-from .turtlebeach import TurtleBeachProvider  # noqa: F401
-from .urx import UrxProvider  # noqa: F401
-from .skullcandy import SkullcandyProvider  # noqa: F401
-from .rapoo import RapooProvider  # noqa: F401
-from .ajazz import AjazzProvider  # noqa: F401
-from .sony_inzone import SonyInzoneProvider  # noqa: F401
-from .atk_nearlink import AtkNearlinkProvider  # noqa: F401
-from .finalmouse import FinalmouseProvider  # noqa: F401
-from .atk_keyboard import AtkKeyboardProvider  # noqa: F401
-from .hyperx_alpha_wireless import HyperXAlphaWirelessProvider  # noqa: F401
-from .jabra import JabraProvider  # noqa: F401
-from .hyperx_cloud_flight import HyperXCloudFlightProvider  # noqa: F401
-from .hyperx_ngenuity import HyperXNgenuityProvider  # noqa: F401
-from .monsgeek import MonsGeekProvider  # noqa: F401
-from .eweadn import EweadnProvider  # noqa: F401
-from .mchose_kb import MchoseKbProvider  # noqa: F401
-from .endgame_we import EndgameWEProvider  # noqa: F401
-from .endgame_4k import Endgame4kProvider  # noqa: F401
-from .plantronics import PlantronicsProvider  # noqa: F401
+
+_LAZY_PROVIDERS = {
+    "AjazzProvider": ".ajazz",
+    "AlienwareProvider": ".alienware",
+    "AmInfinityProvider": ".am_infinity",
+    "AstroProvider": ".astro",
+    "AsusProvider": ".asus",
+    "AtkKeyboardProvider": ".atk_keyboard",
+    "AtkNearlinkProvider": ".atk_nearlink",
+    "AudezeProvider": ".audeze",
+    "AulaProvider": ".aula",
+    "BarracudaProvider": ".barracuda",
+    "BarracudaXProvider": ".barracuda_x",
+    "BluetoothProvider": ".bluetooth",
+    "CorsairProvider": ".corsair",
+    "DareuProvider": ".dareu",
+    "DjiProvider": ".dji",
+    "EightBitDoProvider": ".eightbitdo",
+    "Endgame4kProvider": ".endgame_4k",
+    "EndgameWEProvider": ".endgame_we",
+    "EweadnProvider": ".eweadn",
+    "FinalmouseProvider": ".finalmouse",
+    "GWolvesProvider": ".gwolves",
+    "GloriousProvider": ".glorious",
+    "HyperXAlpha2Provider": ".hyperx_alpha2",
+    "HyperXAlphaWirelessProvider": ".hyperx_alpha_wireless",
+    "HyperXCloud3Provider": ".hyperx_cloud3",
+    "HyperXCloud3SProvider": ".hyperx_cloud3s",
+    "HyperXCloudFlightProvider": ".hyperx_cloud_flight",
+    "HyperXNgenuityProvider": ".hyperx_ngenuity",
+    "HyperXProvider": ".hyperx",
+    "IRocksProvider": ".irocks",
+    "InphicProvider": ".inphic",
+    "JabraProvider": ".jabra",
+    "JblProvider": ".jbl",
+    "KeychronProvider": ".keychron",
+    "LamzuAtlantisProvider": ".lamzu",
+    "LamzuProvider": ".lamzu",
+    "LamzuSinowealthProvider": ".lamzu_sw",
+    "LofreeProvider": ".lofree",
+    "LogitechCenturionProvider": ".logitech_centurion",
+    "LogitechProvider": ".logitech",
+    "MchoseKbProvider": ".mchose_kb",
+    "MchoseProvider": ".mchose",
+    "MchoseV9Provider": ".mchose_v9",
+    "MonsGeekProvider": ".monsgeek",
+    "NinjutsoProvider": ".ninjutso",
+    "NintendoProvider": ".nintendo",
+    "NzxtProvider": ".nzxt",
+    "PlantronicsProvider": ".plantronics",
+    "PlayStationProvider": ".playstation",
+    "PulsarProvider": ".pulsar",
+    "RapooProvider": ".rapoo",
+    "RazerProvider": ".razer",
+    "ShieldProvider": ".shield",
+    "SkullcandyProvider": ".skullcandy",
+    "SonyInzoneProvider": ".sony_inzone",
+    "SteamProvider": ".steam",
+    "SteelSeriesEliteProvider": ".steelseries_elite",
+    "SteelSeriesProvider": ".steelseries",
+    "TurtleBeachProvider": ".turtlebeach",
+    "UrxProvider": ".urx",
+    "VaxeeProvider": ".vaxee",
+    "WLmouseProvider": ".wlmouse",
+    "XInputProvider": ".xinput",
+}
+
+__all__ = ["DeviceStatus", "Provider", *_LAZY_PROVIDERS]
+
+
+def __getattr__(name: str):
+    mod_name = _LAZY_PROVIDERS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(mod_name, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_PROVIDERS))

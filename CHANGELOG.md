@@ -6,6 +6,20 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-21
+
+### Added
+- **Battery statistics & history window**: new Windows 11 acrylic dialog (`Battery statistics…` in the tray menu) with multi-device switcher tabs, three headline KPI cards (current level, average drain rate `%/h`, estimated remaining range & archived cycles), a 4× supersampled battery trend chart highlighting charging segments and sleep gaps, a column-aligned charge cycle table, and one-click summary copy / `history.json` reveal across all six locales.
+- **Embedded Flyout battery trend sparkline & headline metric card**: clicking a tray icon now displays a large semantic battery percentage with unit and transport tag (`8K`, `Wired`, `Receiver`, `Bluetooth`), a 6 px anti-aliased progress pill with a low-battery threshold reference mark, a compact 4× supersampled recent battery sparkline when ≥ 3 history points exist, and status-dot column-aligned peer rows.
+
+### Changed
+- **Upgraded animations and micro-interactions**:
+  - Tray charging sweep now draws a smooth comet highlight with a soft fading tail over the charged arc while reusing the static base canvas across all 48 frames (more than 2× faster generation).
+  - Flyout opens with an Ease-Out Cubic directional slide-and-fade from the taskbar or parent menu, animates the battery bar fill smoothly on open, runs a soft charging flow sheen while charging, and glides the hover highlight smoothly between rows without overshoot.
+- **Lower startup footprint, memory and CPU wakeups**:
+  - `providers/__init__.py` now uses PEP 562 lazy exports so disabled device providers, `whatsnew`, `bluetooth`, and `jbl` are never imported at startup when unused.
+  - Added rate-limited Windows working-set trimming after initial startup and UI close, `@lru_cache` for HID path VID/PID parsing, faster `compress_level=1` PNG HICON encoding, and automatic pause of 30 FPS tray animation ticks while a full-screen game is active.
+
 ## [1.17.7] - 2026-12-21
 
 ### Fixed

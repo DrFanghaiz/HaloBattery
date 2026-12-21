@@ -117,10 +117,14 @@ class HideRenameTestCase(unittest.TestCase):
             mock.patch.object(hb, "save_config", lambda cfg: self.saved.append(dict(cfg))),
             # never depend on what is full screen on the machine running the tests
             mock.patch.object(hb, "fullscreen_app_running", lambda: False),
-            # stop() runs in a thread in hide(); run it at once so the test can check it
-            mock.patch.object(hb.threading, "Thread",
-                              lambda target, args=(), daemon=None: types.SimpleNamespace(
-                                  start=lambda: target(*args))),
+            # stop() runs in a thread in hide(); run it at once so the test can check it.
+            # Keep it a real class so lazily imported providers subclassing threading.Thread still work.
+            mock.patch.object(hb.threading, "Thread", type(
+                "_InlineThread", (_RealThread,), {
+                    "__init__": lambda self, target=None, args=(), daemon=None, **kw: (
+                        setattr(self, "_t", target), setattr(self, "_a", args)) and None,
+                    "start": lambda self: self._t(*self._a) if self._t is not None else None,
+                })),
         ]
         self.saved = []
         for p in patches:

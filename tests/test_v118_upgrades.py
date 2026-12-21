@@ -1,0 +1,212 @@
+"""Tests for personal 1.18.0 upgrades: lazy provider imports, animation upgrades,
+Flyout sparkline / metric / easing, Battery Statistics module, and full-screen anim pause.
+
+No real desktop windows or hardware are used.
+"""
+import os
+import subprocess
+import sys
+import types
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _sandbox  # noqa: F401, E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from halo import flyout, history, icons, stats  # noqa: E402
+from providers.base import DeviceStatus  # noqa: E402
+from test_hide_rename import HideRenameTestCase, hb, make_app  # noqa: E402
+
+
+class LazyImportTests(unittest.TestCase):
+    def test_importing_providers_package_stays_lazy(self):
+        code = (
+            "import sys, providers\n"
+            "assert 'providers.razer' not in sys.modules\n"
+            "assert 'providers.logitech' not in sys.modules\n"
+            "cls = providers.NinjutsoProvider\n"
+            "assert 'providers.ninjutso' in sys.modules\n"
+            "assert 'providers.razer' not in sys.modules\n"
+            "assert cls.name == 'ninjutso'\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = ROOT + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_halo_battery_module_getattr_resolves_lazy_providers(self):
+        import providers
+        self.assertIs(hb.NinjutsoProvider, providers.NinjutsoProvider)
+        with self.assertRaises(AttributeError):
+            _ = hb.NoSuchSymbol12345
+
+    def test_trim_working_set_respects_cooldown_and_never_raises(self):
+        hb._last_trim_at = 0.0
+        with mock.patch.object(hb.sys, "platform", "linux"):
+            self.assertFalse(hb.trim_working_set(force=True))
+            self.assertFalse(hb.trim_working_set(force=False))
+
+
+class CometAnimationTests(unittest.TestCase):
+    def test_comet_charging_frames_have_distinct_motion_and_match_dimensions(self):
+        for light in (False, True):
+            frames = icons.charging_frames(75, True, 20, light, badge="mouse", size=20)
+            self.assertEqual(len(frames), icons.CHARGE_SWEEP_FRAMES)
+            self.assertTrue(all(f.size == (20, 20) for f in frames))
+            self.assertGreaterEqual(len({f.tobytes() for f in frames}), icons.CHARGE_SWEEP_FRAMES // 2)
+
+    def test_comet_charging_frames_preserve_number_inside_ring(self):
+        frames = icons.charging_frames(88, True, 20, False, "", text="88", size=24)
+        plain = icons.charging_frames(88, True, 20, False, "", text="", size=24)
+        self.assertNotEqual(frames[0].tobytes(), plain[0].tobytes())
+
+
+class FlyoutVisualAndMotionTests(unittest.TestCase):
+    def test_ease_out_cubic_boundaries_and_monotonicity(self):
+        self.assertEqual(flyout.ease_out_cubic(0.0), 0.0)
+        self.assertEqual(flyout.ease_out_cubic(1.0), 1.0)
+        self.assertEqual(flyout.ease_out_cubic(-1.0), 0.0)
+        self.assertEqual(flyout.ease_out_cubic(2.0), 1.0)
+        vals = [flyout.ease_out_cubic(i / 10) for i in range(11)]
+        self.assertEqual(vals, sorted(vals))
+        self.assertGreater(flyout.ease_out_cubic(0.5), 0.5)
+
+    def test_entrance_offset_follows_taskbar_edge(self):
+        work = (0, 0, 1920, 1032)
+        self.assertEqual(flyout.entrance_offset((0, 1032, 1920, 1080), work, 1.0), (0, flyout.SLIDE_PX))
+        self.assertEqual(flyout.entrance_offset((0, 0, 1920, 48), (0, 48, 1920, 1080), 1.0), (0, -flyout.SLIDE_PX))
+        self.assertEqual(flyout.entrance_offset((1872, 0, 1920, 1080), (0, 0, 1872, 1080), 1.0), (flyout.SLIDE_PX, 0))
+        self.assertEqual(flyout.entrance_offset((0, 0, 48, 1080), (48, 0, 1920, 1080), 1.0), (-flyout.SLIDE_PX, 0))
+
+    def test_strip_leading_metric_removes_redundant_percentage_only(self):
+        m = ("86", "%", "normal", "8K")
+        self.assertEqual(flyout._strip_leading_metric("86%，约可再使用 2–4 天", m), "约可再使用 2–4 天")
+        self.assertEqual(flyout._strip_leading_metric("86%, charging", m), "charging")
+        self.assertEqual(flyout._strip_leading_metric("86%", m), "")
+        self.assertEqual(flyout._strip_leading_metric("charging", m), "charging")
+        self.assertEqual(flyout._strip_leading_metric("86%, charging", None), "86%, charging")
+
+    def test_bar_image_supports_shimmer_fill_ratio_and_low_threshold(self):
+        for light in (False, True):
+            c = flyout.colours(light)
+            _, kr, kg, kb = flyout.parse_argb(c["key"])
+            key_rgb = (kr, kg, kb)
+            img0 = flyout.render_bar_image(140, 6, 70, "charging", light,
+                                           fill_ratio=0.5, shimmer_phase=0.2, low_threshold=20)
+            img1 = flyout.render_bar_image(140, 6, 70, "charging", light,
+                                           fill_ratio=1.0, shimmer_phase=0.7, low_threshold=20)
+            self.assertEqual(img0.size, (140, 6))
+            self.assertNotEqual(img0.tobytes(), img1.tobytes())
+            self.assertNotIn(key_rgb, [img1.getpixel((x, 3)) for x in range(3, 137)])
+
+    def test_sparkline_image_antialiases_without_colour_key_holes(self):
+        pts = [(1000.0 + i * 300.0, 90 - i, 1 if i >= 8 else 0) for i in range(12)]
+        for light in (False, True):
+            c = flyout.colours(light)
+            _, kr, kg, kb = flyout.parse_argb(c["key"])
+            key_rgb = (kr, kg, kb)
+            img = flyout.render_sparkline_image(180, 38, pts, "normal", light)
+            self.assertEqual(img.size, (180, 38))
+            interior = [img.getpixel((x, 19)) for x in range(10, 170)]
+            self.assertNotIn(key_rgb, interior)
+
+    def test_header_with_metric_bar_and_sparkline_lays_out_cleanly(self):
+        from pystray import Menu, MenuItem as Item
+        pts = [(1000.0 + i * 300.0, 90 - i, 0) for i in range(6)]
+        hdr = flyout.HeaderItem(
+            lambda: "Ninjutso Sora V3",
+            lambda: "85%, about 2 days left",
+            metric=lambda: ("85", "%", "normal", "8K"),
+            bar=lambda: (85, "normal", 20),
+            sparkline=lambda: (pts, "normal", "90% → 85% · 25m"),
+        )
+        rows = flyout.build_rows(Menu(hdr, Item("Exit", lambda: None)))
+        style = types.SimpleNamespace(px=lambda v: v, line=17, metric_line=28, caption_line=14, glyph=lambda g: g)
+        w, h = flyout.layout(rows, style, lambda t: len(t) * 7, lambda g: 10)
+        self.assertGreaterEqual(w, flyout.MIN_WIDTH)
+        self.assertGreater(h, 140)
+        # Redundant leading '85%, ' stripped for display while HeaderItem.detail() stays intact
+        self.assertEqual(rows[0].lines, [("Ninjutso Sora V3", False), ("about 2 days left", True)])
+        self.assertEqual(hdr.detail(), "85%, about 2 days left")
+
+
+class StatsModuleTests(HideRenameTestCase):
+    def _history_with_cycles(self):
+        h = history.History()
+        t0 = 1_700_000_000.0
+        for i in range(12):
+            h.record("ninjutso-v3", 100 - i, False, True, t0 + i * 600.0,
+                     model="Ninjutso Sora V3", source="ninjutso", transport="8k receiver", idle=5.0)
+        # Charge archives cycle 0
+        h.record("ninjutso-v3", 100, True, True, t0 + 8000.0,
+                 model="Ninjutso Sora V3", source="ninjutso", transport="cable", idle=1.0)
+        for i in range(8):
+            h.record("ninjutso-v3", 100 - i, False, True, t0 + 9000.0 + i * 600.0,
+                     model="Ninjutso Sora V3", source="ninjutso", transport="8k receiver", idle=2.0)
+        return h
+
+    def test_summarize_devices_combines_live_and_archived_cycles(self):
+        h = self._history_with_cycles()
+        live = [DeviceStatus("ninjutso-v3", "Ninjutso Sora V3", 93, False, True, "ninjutso", transport="8k receiver")]
+        entries = stats.summarize_devices(h, live, language="zh-CN")
+        self.assertEqual(len(entries), 1)
+        e = entries[0]
+        self.assertEqual(e["name"], "Ninjutso Sora V3")
+        self.assertEqual(e["transport"], "8K")
+        self.assertEqual(e["cycle_count"], 1)
+        self.assertEqual(len(e["cycles"]), 2)
+        self.assertTrue(e["cycles"][0]["is_current"])
+        self.assertFalse(e["cycles"][1]["is_current"])
+        self.assertGreater(len(e["chart_points"]), 5)
+        txt = stats.format_device_summary(e, language="zh-CN")
+        self.assertIn("Ninjutso Sora V3", txt)
+        self.assertIn("93%", txt)
+
+    def test_sparkline_points_and_caption(self):
+        h = self._history_with_cycles()
+        pts = stats.sparkline_points(h.devices["ninjutso-v3"])
+        self.assertGreaterEqual(len(pts), 3)
+        cap = stats.format_sparkline_caption(pts)
+        self.assertIn("→", cap)
+        self.assertIn("%", cap)
+
+    def test_render_history_chart_renders_clean_image_in_both_themes(self):
+        pts = [(1000.0 + i * 600.0, max(10, 100 - i * 4), 1 if i == 10 else 0, 1) for i in range(15)]
+        # Insert a long sleep gap
+        pts.append((pts[-1][0] + 7200.0, 42, 0, 1))
+        for light in (False, True):
+            img = stats.render_history_chart(440, 136, pts, "normal", light)
+            self.assertEqual(img.size, (440, 136))
+
+    def test_anim_loop_pauses_ticks_while_fullscreen_quiet(self):
+        import threading
+        app = make_app({"quiet_fullscreen": True})
+        app.anim_wake = threading.Event()
+        ticked = []
+        fake_ic = types.SimpleNamespace(frames=[object()], tick=lambda i: ticked.append(i))
+        app.icons = {"k": fake_ic}
+        waits = []
+
+        def fake_wait(t):
+            waits.append(t)
+            app.stop_evt.set()
+            return True
+
+        app.stop_evt = mock.Mock(is_set=lambda: bool(waits), wait=fake_wait)
+        with mock.patch.object(hb, "fullscreen_app_running", lambda: True):
+            app.anim_loop()
+        self.assertEqual(waits, [1.0])
+        self.assertEqual(ticked, [])
+
+    def test_menu_exposes_battery_statistics_entry(self):
+        app = make_app({"language": "zh-CN"})
+        menu = app.build_menu(None)
+        rows = flyout.build_rows(menu)
+        self.assertIn("电量统计与历史…", [r.text for r in rows])
+
+
+if __name__ == "__main__":
+    unittest.main()

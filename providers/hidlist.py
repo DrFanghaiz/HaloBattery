@@ -18,6 +18,7 @@ On other platforms (and in tests) it falls back to plain hid.enumerate().
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 import re
 import sys
 import threading
@@ -47,10 +48,12 @@ _VID_RE = re.compile(r"vid[_&]([0-9a-f]{4,8})")
 _PID_RE = re.compile(r"pid[_&]([0-9a-f]{4,8})")
 
 
+@lru_cache(maxsize=512)
 def _path_vids(path: str) -> FrozenSet[int]:
     return frozenset(int(m.group(1)[-4:], 16) for m in _VID_RE.finditer(path))
 
 
+@lru_cache(maxsize=512)
 def _path_pids(path: str) -> FrozenSet[int]:
     return frozenset(int(m.group(1)[-4:], 16) for m in _PID_RE.finditer(path))
 

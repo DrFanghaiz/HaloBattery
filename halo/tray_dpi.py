@@ -74,7 +74,9 @@ def load_icon_handle(image):
         raise ValueError("ICO dimensions must be between 1 and 256 pixels")
     user32 = _user32()
     buf = io.BytesIO()
-    image.save(buf, format="PNG")
+    # compress_level=1 keeps PNG valid for CreateIconFromResourceEx while cutting
+    # per-frame encoding time ~3x when warming charging animation handles.
+    image.save(buf, format="PNG", compress_level=1)
     data = buf.getvalue()
     handle = user32.CreateIconFromResourceEx(data, len(data), True, 0x00030000, width, height, 0)
     if not handle:

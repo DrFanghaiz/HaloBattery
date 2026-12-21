@@ -27,6 +27,7 @@ Debug: python halo_battery.pyw --probe
 """
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -43,7 +44,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 APP_NAME = "HaloBattery"
 APP_TITLE = "Halo Battery"
-VERSION = "1.17.7"
+VERSION = "1.18.0"
 PRETEND_VERSION = ""             # --pretend-version 1.0.0: test the updater with a built copy
 LEGACY_NAME = "BatteryTray"      # the app's previous name (settings and autostart are migrated)
 
@@ -171,26 +172,63 @@ except ImportError:
 import pystray  # noqa: E402
 from pystray import Menu, MenuItem as Item  # noqa: E402
 
-from halo import flyout, history, icons, updates, whatsnew, winevents  # noqa: E402
+from halo import flyout, history, icons, stats, updates, winevents  # noqa: E402
 from halo import i18n, tray_dpi  # noqa: E402
 import providers as _providers_pkg  # noqa: E402
-from providers import hidlist  # noqa: E402
-from providers import (AmInfinityProvider, AstroProvider, AsusProvider,  # noqa: E402
-                       AudezeProvider, BarracudaProvider, BarracudaXProvider, BluetoothProvider, CorsairProvider,
-                       DeviceStatus, DjiProvider,
-                       EightBitDoProvider,
-                       GWolvesProvider, HyperXAlpha2Provider, HyperXCloud3Provider, HyperXCloud3SProvider,
-                       HyperXProvider, JblProvider,
-                       KeychronProvider, LamzuProvider, LofreeProvider, LogitechProvider,
-                       LogitechCenturionProvider,
-                       MchoseProvider, NintendoProvider, NinjutsoProvider, NzxtProvider, PlayStationProvider, PulsarProvider,
-                       RazerProvider, SteelSeriesEliteProvider, SteelSeriesProvider,
-                       VaxeeProvider, WLmouseProvider, XInputProvider, SteamProvider, EndgameWEProvider,
-                       AjazzProvider, AtkKeyboardProvider, AtkNearlinkProvider, AulaProvider, DareuProvider,
-                       EweadnProvider, FinalmouseProvider, HyperXAlphaWirelessProvider, HyperXCloudFlightProvider,
-                       InphicProvider, JabraProvider, LamzuAtlantisProvider, MchoseKbProvider, MchoseV9Provider, MonsGeekProvider, RapooProvider, ShieldProvider, SkullcandyProvider, SonyInzoneProvider, TurtleBeachProvider, Endgame4kProvider, PlantronicsProvider, HyperXNgenuityProvider, IRocksProvider, AlienwareProvider, GloriousProvider, LamzuSinowealthProvider, UrxProvider)
-from providers.bluetooth import BluetoothWatcher  # noqa: E402
-from providers.jbl import PROBE_LISTEN_S as JBL_PROBE_LISTEN_S  # noqa: E402
+from providers import DeviceStatus, hidlist  # noqa: E402
+
+_LAZY_EXTRAS = {
+    "whatsnew": ("halo.whatsnew", None),
+    "BluetoothWatcher": ("providers.bluetooth", "BluetoothWatcher"),
+    "JBL_PROBE_LISTEN_S": ("providers.jbl", "PROBE_LISTEN_S"),
+}
+
+
+def __getattr__(name: str):
+    """Resolve rarely used modules and provider classes on demand to cut startup footprint."""
+    extra = _LAZY_EXTRAS.get(name)
+    if extra is not None:
+        from importlib import import_module
+        mod = import_module(extra[0])
+        val = mod if extra[1] is None else getattr(mod, extra[1])
+        globals()[name] = val
+        return val
+    if hasattr(_providers_pkg, name):
+        val = getattr(_providers_pkg, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_last_trim_at = 0.0
+_TRIM_COOLDOWN_S = 30.0
+
+
+def trim_working_set(force: bool = False) -> bool:
+    """Gently ask Windows to page out cold startup/UI pages after idle transitions.
+
+    Never called inside hot polling loops: rate-limited by `_TRIM_COOLDOWN_S` unless forced.
+    """
+    global _last_trim_at
+    now = time.monotonic()
+    if not force and now - _last_trim_at < _TRIM_COOLDOWN_S:
+        return False
+    _last_trim_at = now
+    gc.collect()
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessWorkingSetSizeEx.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint32,
+        ]
+        k32.SetProcessWorkingSetSizeEx.restype = ctypes.c_int
+        neg1 = ctypes.c_size_t(-1).value
+        return bool(k32.SetProcessWorkingSetSizeEx(k32.GetCurrentProcess(), neg1, neg1, 0))
+    except Exception:
+        return False
 
 HEADSET_WORDS = ("blackshark", "kraken", "barracuda", "nari", "thresher", "headset",
                  "headphone", "earbud", "buds", "hammerhead", "airpods")
@@ -1506,7 +1544,7 @@ class App:
         self.history.load()
         self.held: Dict[tuple, tuple] = {}      # (device key, kind) -> English text/title + parameters
         self.was_quiet = False
-        self.bt = BluetoothProvider()
+        self._bt = None
         self.icons: Dict[str, DeviceIcon] = {}
         self.started = time.monotonic()
         self.placeholder: Optional[pystray.Icon] = None
@@ -1539,6 +1577,23 @@ class App:
         # the tray menu (flyout.py); None = pystray's classic menu
         self.flyout: Optional[flyout.FlyoutHost] = (
             flyout.FlyoutHost() if sys.platform == "win32" and self.cfg.get("fluent_menu", True) else None)
+        if self.flyout is not None:
+            self.flyout.on_close = self._on_ui_closed
+
+    @property
+    def bt(self):
+        """Lazily instantiate BluetoothProvider only when Bluetooth is enabled or inspected."""
+        if self._bt is None:
+            self._bt = _providers_pkg.BluetoothProvider()
+        return self._bt
+
+    @bt.setter
+    def bt(self, value) -> None:
+        self._bt = value
+
+    def _on_ui_closed(self) -> None:
+        """Trim transient UI/bitmap memory after a Flyout or dialog closes."""
+        threading.Thread(target=trim_working_set, daemon=True).start()
 
     # ---------------- menu
     def tr(self, key: str, **params) -> str:
@@ -1664,10 +1719,31 @@ class App:
                 return base + self.charging_extra_text(owner.status)
             return ""
 
+        def header_metric():
+            if owner and owner.status and owner.status.level is not None and not owner.status.approx:
+                st = owner.status
+                lang = self.cfg.get("language", "en")
+                tag = stats.format_transport(getattr(st, "transport", ""), language=lang)
+                return (str(st.level), "%", self.state_color_kind(st), tag)
+            return None
+
         def header_bar():
             if owner and owner.status and owner.status.level is not None and not owner.status.approx:
-                return (owner.status.level, self.state_color_kind(owner.status))
+                return (owner.status.level, self.state_color_kind(owner.status), self.low_for(owner.status))
             return None
+
+        def header_sparkline():
+            if not (owner and owner.status):
+                return None
+            st = owner.status
+            entry = getattr(self, "history", None)
+            dev_hist = entry.devices.get(st.key) if (entry is not None and isinstance(getattr(entry, "devices", None), dict)) else None
+            if not isinstance(dev_hist, dict):
+                return None
+            pts = stats.sparkline_points(dev_hist)
+            if len(pts) < 3:
+                return None
+            return (pts, self.state_color_kind(st), stats.format_sparkline_caption(pts))
 
         def header_peers():
             lang = self.cfg.get("language", "en")
@@ -1894,10 +1970,16 @@ class App:
                  checked=lambda it: self.cfg.get("percent_in_icon", False)),
         ]
 
+        diag_item = Item(tr("menu.diagnostics"), lambda i, it: self.request_diag())
+        diag_item.flyout_before = [
+            Item(tr("menu.stats"), lambda i, it: self.show_stats(owner)),
+        ]
+
         return Menu(
             flyout.HeaderItem(header_title, header_detail,
                               edit=(lambda icon: self.rename(owner)) if owner is not None else None,
-                              bar=header_bar, peers=header_peers),
+                              metric=header_metric, bar=header_bar,
+                              sparkline=header_sparkline, peers=header_peers),
             Item(update_text, lambda i, it: self.start_update(),
                  visible=lambda it: self.update is not None),
             *device_items,
@@ -1907,9 +1989,30 @@ class App:
             Item(tr("menu.hidden"), Menu(hidden_items),
                  visible=lambda it: bool(self._settings_map("hidden"))),
             Menu.SEPARATOR,
-            Item(tr("menu.diagnostics"), lambda i, it: self.request_diag()),
+            diag_item,
             Item(tr("menu.exit", version=VERSION), lambda i, it: self.quit()),
         )
+
+    def show_stats(self, owner: Optional[DeviceIcon] = None) -> None:
+        """Open the acrylic Battery Statistics & History window."""
+        with self.lock:
+            live = [ic.status for ic in list(self.icons.values()) if getattr(ic, "status", None) is not None]
+            selected_key = owner.status.key if (owner and owner.status) else (live[0].key if live else None)
+            lang = self.cfg.get("language", "en")
+            entries = stats.summarize_devices(
+                self.history, live,
+                display_name_fn=self.display_name,
+                color_kind_fn=self.state_color_kind,
+                time_left_fn=lambda st: self.time_left_text(st, language=lang),
+                language=lang,
+            )
+        host = getattr(self, "flyout", None)
+        if host is None:
+            host = getattr(self, "flyout_dialogs", None)
+            if host is None:
+                host = self.flyout_dialogs = flyout.FlyoutHost()
+        stats.show(host, entries, selected_key=selected_key,
+                   history_path=HISTORY_PATH, language=lang, on_close=self._on_ui_closed)
 
     # ---------------- hide / rename
     def _settings_map(self, key: str) -> Dict[str, object]:
@@ -2399,7 +2502,8 @@ class App:
         while not self.stop_evt.is_set():
             if self.cfg["bluetooth"] and sys.platform == "win32" and not self.bt_watch_failed:
                 if self.bt_watch is None:
-                    self.bt_watch = BluetoothWatcher(self.bt, self._bt_update).start()
+                    from providers.bluetooth import BluetoothWatcher as _BtWatcher
+                    self.bt_watch = _BtWatcher(self.bt, self._bt_update).start()
                 if self.bt_watch.failed:
                     self.bt_watch_failed = True
                     self.bt_watch = None
@@ -2603,6 +2707,7 @@ class App:
             self.full_state[st.key] = "charging"
 
     def loop(self):
+        first_poll = True
         while not self.stop_evt.is_set():
             # snapshot BEFORE polling: anything that changes while the poll runs
             # (a controller switched off mid-poll) still triggers the next poll
@@ -2612,6 +2717,9 @@ class App:
                 self.apply(results)
             except Exception:
                 log.exception("apply")
+            if first_poll:
+                first_poll = False
+                trim_working_set(force=True)
             quiet = self.quiet()
             if quiet != self.was_quiet:
                 self.was_quiet = quiet
@@ -2765,7 +2873,8 @@ class App:
     def anim_loop(self):
         """Advances charging frames at 30 FPS; other icons are left alone.
         While nothing charges, the thread sleeps until an icon starts its frames instead of
-        waking for animation ticks with nothing to animate."""
+        waking for animation ticks with nothing to animate. Also pauses 30 FPS tray swaps
+        while a full-screen game hides the taskbar."""
         step = icons.BREATH_PERIOD / icons.BREATH_FRAMES
         while not self.stop_evt.is_set():
             self.anim_wake.clear()      # before the check: frames set after it wake the wait
@@ -2773,6 +2882,10 @@ class App:
                 return
             if not any(ic.frames for ic in list(self.icons.values())):
                 self.anim_wake.wait()   # DeviceIcon._update or quit() sets it
+                continue
+            if self.quiet():
+                if self.stop_evt.wait(1.0):
+                    return
                 continue
             if self.stop_evt.wait(step):
                 return
@@ -3035,9 +3148,10 @@ class App:
         host = getattr(self, "flyout", None)
         if host is None:
             host = self.flyout_dialogs = flyout.FlyoutHost()
-        whatsnew.show(host, VERSION, notes.get("notes", ""), notes.get("url") or updates.RELEASES_URL,
-                      from_version=from_version, date=notes.get("date", ""), open_url=self.open_url,
-                      language=self.cfg.get("language", "en"))
+        from halo import whatsnew as _whatsnew
+        _whatsnew.show(host, VERSION, notes.get("notes", ""), notes.get("url") or updates.RELEASES_URL,
+                       from_version=from_version, date=notes.get("date", ""), open_url=self.open_url,
+                       language=self.cfg.get("language", "en"))
 
     def open_url(self, url: str) -> None:
         try:
@@ -3158,7 +3272,7 @@ def probe():
     app = App.__new__(App)
     app.cfg = load_config()
     app.providers = make_providers(jbl_listen_first=jbl_probe_listen_s)
-    app.bt = BluetoothProvider()
+    app.bt = _providers_pkg.BluetoothProvider()
     res = []
     sections = []
     for p in app.providers + [app.bt]:
@@ -3190,7 +3304,8 @@ def show_whats_new_only() -> None:
     except Exception as e:
         log.info("what's new: release notes not available (%s)", e)
         notes, url, date = "", updates.RELEASES_URL, ""
-    closed = whatsnew.show(host, VERSION, notes, url, from_version="", date=date,
+    from halo import whatsnew as _whatsnew
+    closed = _whatsnew.show(host, VERSION, notes, url, from_version="", date=date,
                            open_url=app.open_url, language=app.cfg.get("language", "en"))
     closed.wait()
     host.stop()
