@@ -343,11 +343,25 @@ def download(rel: Release, dest_dir: str, current: str,
             except DownloadCancelled:
                 raise
             except (urllib.error.HTTPError,) as e:
-                if e.code in (400, 401, 403, 404, 410, 416) or attempt + 1 >= attempts:
+                code = e.code
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                if code == 416 and done > 0 and attempt + 1 < attempts:
+                    log.info("update: HTTP 416 on resume (%d bytes), restarting download from byte 0", done)
+                    done = 0
+                    last_pct = -1
+                    sha = hashlib.sha256()
+                    _emit_phase("retrying")
+                    _sleep_cancelable(DOWNLOAD_RETRY_BACKOFF[0], cancel, sleep)
+                    _emit_phase("downloading")
+                    continue
+                if code in (400, 401, 403, 404, 410, 416) or attempt + 1 >= attempts:
                     raise
                 delay = DOWNLOAD_RETRY_BACKOFF[min(attempt, len(DOWNLOAD_RETRY_BACKOFF) - 1)]
                 log.info("update: download HTTP %s (attempt %d/%d), retrying in %.1f s",
-                         e.code, attempt + 1, attempts, delay)
+                         code, attempt + 1, attempts, delay)
                 _emit_phase("retrying")
                 _sleep_cancelable(delay, cancel, sleep)
                 _emit_phase("downloading")

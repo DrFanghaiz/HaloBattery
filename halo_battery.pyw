@@ -44,7 +44,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 APP_NAME = "HaloBattery"
 APP_TITLE = "Halo Battery"
-VERSION = "1.18.3"
+VERSION = "1.18.4"
 PRETEND_VERSION = ""             # --pretend-version 1.0.0: test the updater with a built copy
 LEGACY_NAME = "BatteryTray"      # the app's previous name (settings and autostart are migrated)
 
@@ -3114,8 +3114,9 @@ class App:
         if dlg is not None and dlg.is_open:
             dlg.update(**fields)
 
-    def _on_updater_closed(self) -> None:
-        self.update_dialog = None
+    def _on_updater_closed(self, ctrl=None) -> None:
+        if ctrl is None or self.update_dialog is ctrl:
+            self.update_dialog = None
         self._on_ui_closed()
 
     def open_updater(self, *, check: bool = True, auto_install: bool = False) -> None:
@@ -3133,6 +3134,7 @@ class App:
             return
         from halo import updater_ui as _updater_ui
         lang = self.cfg.get("language", "en")
+        ctrl_ref = [None]
         ctrl = _updater_ui.show(
             host, current_version=VERSION,
             install_ok=bool(getattr(self, "install_ok", False)),
@@ -3142,8 +3144,9 @@ class App:
             on_install=self._begin_download,
             on_cancel=self.cancel_update,
             on_open_url=self.open_update,
-            on_close=self._on_updater_closed,
+            on_close=lambda: self._on_updater_closed(ctrl_ref[0]),
         )
+        ctrl_ref[0] = ctrl
         if ctrl is None:
             if auto_install:
                 self._begin_download()
@@ -3181,7 +3184,8 @@ class App:
             log.info("update check failed: %s", e)   # offline, rate limit: try again later
             self.cfg["update_last"] = time.time() - updates.CHECK_EVERY + 3 * 3600
             save_config(self.cfg)
-            self._sync_updater_ui(state="error", error=str(e), release=None)
+            if getattr(self, "update_progress", None) is None:
+                self._sync_updater_ui(state="error", error=str(e), release=None)
             if manual:
                 self.notify_update("notification.update_check_failed", error=str(e))
             return
@@ -3191,9 +3195,10 @@ class App:
             log.info("update available: v%s (running v%s)", rel.version, VERSION)
             self.update = rel
             self.refresh_menus()
-            self._sync_updater_ui(state="available", release=rel,
-                                  install_ok=bool(getattr(self, "install_ok", False)),
-                                  install_why=str(getattr(self, "install_why", "")))
+            if getattr(self, "update_progress", None) is None:
+                self._sync_updater_ui(state="available", release=rel,
+                                      install_ok=bool(getattr(self, "install_ok", False)),
+                                      install_why=str(getattr(self, "install_why", "")))
             if manual or self.cfg.get("update_notified") != rel.version:
                 self.cfg["update_notified"] = rel.version
                 self.notify_any(update_text(rel.version, self.install_ok), f"{APP_TITLE} update", kind="update",
@@ -3201,7 +3206,8 @@ class App:
         else:
             self.update = None
             self.refresh_menus()
-            self._sync_updater_ui(state="up_to_date", release=None)
+            if getattr(self, "update_progress", None) is None:
+                self._sync_updater_ui(state="up_to_date", release=None)
             if manual:
                 self.notify_update("notification.update_current", version=VERSION)
         save_config(self.cfg)
@@ -3235,6 +3241,8 @@ class App:
             with self.update_lock:
                 if rel is None or not rel.zip_url:   # only the version is known (the last check)
                     rel = updates.fetch_latest(VERSION)
+                    if cancel.is_set():
+                        raise updates.DownloadCancelled("cancelled")
                     if not updates.is_newer(rel.version, VERSION):
                         raise ValueError(f"v{VERSION} is already the latest version")
                     self.update = rel
@@ -3349,6 +3357,7 @@ class App:
                 write_json(STATUS_PATH, self.status_data([], running=False))
             except OSError as e:
                 log.warning("status file: %s", e)
+        self.cancel_update()
         self.update_wake.set()
         self.anim_wake.set()
         self.theme_evt.set()

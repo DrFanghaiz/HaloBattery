@@ -6,6 +6,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.4] - 2026-12-22
+
+### Fixed
+- **Updater dialog reopen race & background check isolation**: closing an old updater dialog when reopening it can no longer clear `App.update_dialog` for the new window, and a background `check_update()` no longer overwrites an active download progress screen.
+- **Continuous progress bar across reconnect/reopen**: resuming after a transient network drop (`retrying -> downloading`) or reopening the updater mid-download now preserves the current percentage instead of snapping back to 0%.
+- **HTTP 416 resume fallback, read-only hint visibility, and exit cleanup**: `updates.download()` restarts cleanly from byte 0 if a server answers `416 Range Not Satisfiable` during resume; read-only/source installs now show the hint even when release notes are present; and exiting the app cancels any active download cleanly.
+
 ## [1.18.3] - 2026-12-22
 
 ### Added

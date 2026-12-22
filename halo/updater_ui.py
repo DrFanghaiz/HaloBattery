@@ -325,6 +325,7 @@ class _UpdaterDialog:
         self.images: List[object] = []
         self._drag: Optional[Tuple[int, int]] = None
         self._anim_id = None
+        self._fade_id = None
         self._anim_t0 = time.perf_counter()
 
         self.w, self.h, self.notes_h = fit_dialog_size(self.work, self.scale, self.state, False)
@@ -406,6 +407,7 @@ class _UpdaterDialog:
         w.activate(hwnd)
 
     def _fade(self) -> None:
+        self._fade_id = None
         if self.win is None:
             return
         t = min(1.0, (time.perf_counter() - self._fade_start) * 1000.0 / FADE_MS)
@@ -420,7 +422,7 @@ class _UpdaterDialog:
         except Exception:
             return
         if t < 1.0:
-            self.win.after(12, self._fade)
+            self._fade_id = self.win.after(12, self._fade)
 
     def _is_animated_state(self) -> bool:
         return self.state in ("checking", "downloading", "retrying", "verifying", "unpacking", "installing")
@@ -474,8 +476,9 @@ class _UpdaterDialog:
         if "install_why" in fields:
             self.install_why = str(fields["install_why"] or "")
 
-        if self.state == "downloading" and old_state != "downloading":
-            self.display_pct = 0.0
+        if self.state == "downloading" and old_state not in ("downloading", "retrying"):
+            # Preserve progress when reopening mid-download; start from 0 for a fresh download
+            self.display_pct = self.progress_pct
             self.progress_pct = max(0.0, self.progress_pct)
 
         new_w, new_h, new_nh = fit_dialog_size(self.work, self.scale, self.state, bool(self.notes_lines))
@@ -617,7 +620,8 @@ class _UpdaterDialog:
             y += ver_h + self.px(10)
 
             if self.notes_lines and self.notes_h > 0:
-                nh = max(self.px(72), footer_y - y - self.px(14))
+                ro_reserve = self.px(26) if not self.install_ok else 0
+                nh = max(self.px(64), footer_y - y - self.px(14) - ro_reserve)
                 flyout.rounded_rect(cv, pad, y, pad + inner_w, y + nh, self.px(8), card_bg)
                 pad_n = self.px(12)
                 rows = self._layout_notes_rows(inner_w - pad_n * 2 - self.px(8))
@@ -644,6 +648,11 @@ class _UpdaterDialog:
                     bx1 = pad + inner_w - self.px(5)
                     bx0 = bx1 - max(2, self.px(3))
                     flyout.rounded_rect(cv, bx0, ty0, bx1, ty0 + thumb_h, max(1, self.px(2)), c["muted"])
+                if not self.install_ok:
+                    hint = self._tr("updater.readonly_hint", reason=self.install_why or "")
+                    cv.create_text(pad + self.px(2), y + nh + self.px(7),
+                                   text=flyout.ellipsize(hint, inner_w - self.px(4), self.f_small.measure),
+                                   font=self.f_small, fill=c["muted"], anchor="nw")
             elif not self.install_ok:
                 ch = max(self.px(44), footer_y - y - self.px(14))
                 flyout.rounded_rect(cv, pad, y, pad + inner_w, y + ch, self.px(8), card_bg)
@@ -846,12 +855,14 @@ class _UpdaterDialog:
         global _ACTIVE_DIALOG
         if _ACTIVE_DIALOG is self:
             _ACTIVE_DIALOG = None
-        if self._anim_id is not None and self.win is not None:
-            try:
-                self.win.after_cancel(self._anim_id)
-            except Exception:
-                pass
-            self._anim_id = None
+        for attr in ("_anim_id", "_fade_id"):
+            tid = getattr(self, attr, None)
+            if tid is not None and self.win is not None:
+                try:
+                    self.win.after_cancel(tid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         self.images.clear()
         for t in (self.win, self.catcher):
             if t is not None:

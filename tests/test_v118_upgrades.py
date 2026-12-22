@@ -645,6 +645,122 @@ class InAppUpdaterUpgradeTests(unittest.TestCase):
         self.assertEqual(app.opened, [])
         self.assertTrue(any(e.get("state") == "error" and "timed out" in e.get("error", "") for e in events))
 
+    def test_reopening_updater_does_not_clear_new_controller_on_old_close(self):
+        app = make_app()
+        ctrl1 = object()
+        ctrl2 = object()
+        app.update_dialog = ctrl2
+        app._on_ui_closed = lambda: None
+        # Stale close callback from ctrl1 must NOT wipe out ctrl2
+        app._on_updater_closed(ctrl1)
+        self.assertIs(app.update_dialog, ctrl2)
+        app._on_updater_closed(ctrl2)
+        self.assertIsNone(app.update_dialog)
+
+    def test_background_check_update_does_not_overwrite_active_download_dialog(self):
+        from halo import updates
+        app = make_app()
+        app.update_progress = 42
+        app.install_ok = True
+        app.refresh_menus = lambda: None
+        app.notify_any = lambda *a, **k: None
+        events = []
+
+        class FakeDlg:
+            is_open = True
+
+            def update(self, **kw):
+                events.append(kw)
+
+        app.update_dialog = FakeDlg()
+        rel = updates.Release("99.0.0", "https://example.invalid")
+        with mock.patch.object(hb, "save_config", lambda cfg: None), \
+                mock.patch.object(hb.updates, "fetch_latest", lambda cur: rel):
+            app.check_update(manual=False)
+        self.assertEqual(events, [])
+
+    def test_download_recovers_from_http_416_range_error(self):
+        import hashlib
+        import io
+        import shutil
+        import tempfile
+        import urllib.error
+        from halo import updates
+
+        payload = self._make_zip({"HaloBattery.exe": b"Z" * 2048})
+        sha = hashlib.sha256(payload).hexdigest()
+        rel = updates.Release("1.18.4", "https://example.invalid/rel",
+                              zip_url="https://example.invalid/HaloBattery-1.18.4-personal.zip",
+                              zip_size=len(payload), sha256=sha)
+        calls = {"n": 0}
+
+        class PartResp:
+            def __init__(self, data, fail_after=None):
+                self._buf = io.BytesIO(data)
+                self.status = 200
+                self.headers = {"Content-Length": str(len(data))}
+                self._fail_after = fail_after
+                self._read = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                if self._fail_after is not None and self._read >= self._fail_after:
+                    raise ConnectionResetError("drop")
+                chunk = self._buf.read(min(n, 256))
+                self._read += len(chunk)
+                return chunk
+
+        def fake_opener(req, timeout=30):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return PartResp(payload, fail_after=512)
+            if calls["n"] == 2:
+                raise urllib.error.HTTPError(req.full_url, 416, "Range Not Satisfiable", {}, None)
+            self.assertIsNone(req.get_header("Range"))
+            return PartResp(payload)
+
+        tmp = tempfile.mkdtemp()
+        try:
+            app_dir = updates.download(rel, os.path.join(tmp, "stage"), "1.18.3",
+                                       opener=fake_opener, retries=3, sleep=lambda s: None)
+            self.assertTrue(os.path.isfile(os.path.join(app_dir, "HaloBattery.exe")))
+            self.assertEqual(calls["n"], 3)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_updater_progress_does_not_snap_to_zero_on_resume_or_reopen(self):
+        from halo import updater_ui
+        host = flyout.FlyoutHost()
+        res = {}
+        done = threading.Event()
+
+        def _check():
+            try:
+                dlg = updater_ui._UpdaterDialog(host, current_version="1.18.3", install_ok=True, language="en")
+                dlg.win.withdraw()
+                dlg.catcher.withdraw()
+                # Reopen mid-download at 64%
+                dlg.apply_state(state="downloading", progress=64, done_bytes=100, total_bytes=156)
+                res["reopen"] = dlg.display_pct
+                # Transition to retrying then back to downloading
+                dlg.apply_state(state="retrying")
+                dlg.apply_state(state="downloading")
+                res["resume"] = dlg.display_pct
+                dlg.close()
+            finally:
+                done.set()
+
+        self.assertTrue(host.call(_check))
+        self.assertTrue(done.wait(10))
+        host.stop()
+        self.assertEqual(res["reopen"], 64.0)
+        self.assertEqual(res["resume"], 64.0)
+
 
 if __name__ == "__main__":
     unittest.main()
