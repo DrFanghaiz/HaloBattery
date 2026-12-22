@@ -28,6 +28,7 @@ portable.txt (portable mode keeps them in the app folder) are never touched.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -36,7 +37,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 import zipfile
@@ -71,7 +74,33 @@ def invalidate_cache_for_repo(cfg: dict, repo: Optional[str] = None) -> bool:
     return True
 TIMEOUT = 10
 DOWNLOAD_TIMEOUT = 30            # per read of the zip, not the whole download
+DOWNLOAD_RETRIES = 3             # automatic attempts on transient network errors
+DOWNLOAD_RETRY_BACKOFF = (1.5, 3.0)
 CHUNK = 64 * 1024
+
+
+class DownloadCancelled(Exception):
+    """Raised when the user cancels an in-progress update download."""
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Human-readable byte count ('16.8 MB', '420 KB', '0 B')."""
+    n = max(0, int(num_bytes))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def format_speed(bytes_per_sec: float) -> str:
+    """Human-readable transfer rate ('1.4 MB/s', '320 KB/s')."""
+    bps = max(0.0, float(bytes_per_sec))
+    if bps < 1024:
+        return f"{bps:.0f} B/s"
+    if bps < 1024 * 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{bps / (1024 * 1024):.1f} MB/s"
 
 EXE_NAME = "HaloBattery.exe"
 INTERNAL = "_internal"           # PyInstaller's folder with Python and the libraries
@@ -202,12 +231,33 @@ def _remove(path: str) -> None:
             pass
 
 
+def _sleep_cancelable(seconds: float, cancel: Optional[threading.Event],
+                      sleep: Callable[[float], None]) -> None:
+    if seconds <= 0:
+        return
+    if cancel is not None:
+        if cancel.wait(seconds):
+            raise DownloadCancelled("cancelled")
+    else:
+        sleep(seconds)
+
+
 def download(rel: Release, dest_dir: str, current: str,
              progress: Optional[Callable[[int], None]] = None,
-             opener: Callable = urllib.request.urlopen) -> str:
+             opener: Callable = urllib.request.urlopen,
+             *, cancel: Optional[threading.Event] = None,
+             on_detail: Optional[Callable[[int, int, float], None]] = None,
+             on_phase: Optional[Callable[[str], None]] = None,
+             retries: int = DOWNLOAD_RETRIES,
+             sleep: Callable[[float], None] = time.sleep) -> str:
     """Download the release zip into dest_dir (emptied first), check it and unpack it.
-    -> the unpacked app folder (the one with HaloBattery.exe). progress(percent) is
-    called as it goes. Raises on any problem."""
+    -> the unpacked app folder (the one with HaloBattery.exe).
+
+    Retries transient network errors automatically (up to `retries` attempts) and
+    resumes with HTTP Range when supported by the server. `cancel` aborts cleanly
+    and removes partial files. `progress(percent)` and optional `on_detail(done,
+    total, bytes_per_sec)` / `on_phase(name)` drive UI feedback.
+    """
     if not rel.zip_url:
         raise ValueError(f"release v{rel.version} has no HaloBattery-{rel.version}.zip")
     _remove(dest_dir)
@@ -215,31 +265,123 @@ def download(rel: Release, dest_dir: str, current: str,
     zip_path = os.path.join(dest_dir, f"HaloBattery-{rel.version}.zip")
     sha = hashlib.sha256()
     done = 0
-    last = -1
-    req = urllib.request.Request(rel.zip_url, headers={"User-Agent": f"HaloBattery/{current}"})
-    with opener(req, timeout=DOWNLOAD_TIMEOUT) as resp, open(zip_path, "wb") as f:
-        total = rel.zip_size or int(resp.headers.get("Content-Length") or 0)
-        while True:
-            chunk = resp.read(CHUNK)
-            if not chunk:
+    last_pct = -1
+    attempts = max(1, int(retries))
+    speed_bps = 0.0
+    total = rel.zip_size
+
+    def _emit_phase(phase: str) -> None:
+        if on_phase is not None:
+            on_phase(phase)
+
+    def _check_cancel() -> None:
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled("cancelled")
+
+    try:
+        _emit_phase("downloading")
+        for attempt in range(attempts):
+            _check_cancel()
+            headers = {"User-Agent": f"HaloBattery/{current}"}
+            if done > 0:
+                headers["Range"] = f"bytes={done}-"
+            req = urllib.request.Request(rel.zip_url, headers=headers)
+            try:
+                with opener(req, timeout=DOWNLOAD_TIMEOUT) as resp:
+                    status = getattr(resp, "status", None)
+                    if status is None and hasattr(resp, "getcode"):
+                        try:
+                            status = resp.getcode()
+                        except Exception:
+                            status = None
+                    resuming = done > 0 and status == 206
+                    if not resuming:
+                        done = 0
+                        last_pct = -1
+                        sha = hashlib.sha256()
+                        mode = "wb"
+                        content_len = int(resp.headers.get("Content-Length") or 0)
+                        total = rel.zip_size or content_len
+                    else:
+                        mode = "ab"
+                        if not total:
+                            content_len = int(resp.headers.get("Content-Length") or 0)
+                            if content_len:
+                                total = done + content_len
+                    win_t = time.monotonic()
+                    win_b = 0
+                    last_detail_t = 0.0
+                    with open(zip_path, mode) as f:
+                        while True:
+                            _check_cancel()
+                            chunk = resp.read(CHUNK)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            sha.update(chunk)
+                            n = len(chunk)
+                            done += n
+                            win_b += n
+                            now_m = time.monotonic()
+                            dt = now_m - win_t
+                            if dt >= 0.35:
+                                inst = win_b / dt
+                                speed_bps = inst if speed_bps <= 0 else (speed_bps * 0.6 + inst * 0.4)
+                                win_t = now_m
+                                win_b = 0
+                            if progress is not None and total:
+                                pct = min(99, done * 100 // total)
+                                if pct != last_pct:
+                                    last_pct = pct
+                                    progress(pct)
+                            if on_detail is not None and (now_m - last_detail_t >= 0.12 or (total and done >= total)):
+                                last_detail_t = now_m
+                                on_detail(done, total, speed_bps)
+                    if on_detail is not None:
+                        on_detail(done, total, speed_bps)
                 break
-            f.write(chunk)
-            sha.update(chunk)
-            done += len(chunk)
-            if progress is not None and total:
-                pct = min(99, done * 100 // total)
-                if pct != last:
-                    last = pct
-                    progress(pct)
-    if rel.zip_size and done != rel.zip_size:
-        raise ValueError(f"download incomplete: {done} of {rel.zip_size} bytes")
-    if rel.sha256 and sha.hexdigest() != rel.sha256:
-        raise ValueError("download damaged: SHA-256 does not match the release")
-    app = unpack(zip_path, os.path.join(dest_dir, "new"))
-    _remove(zip_path)
-    if progress is not None:
-        progress(100)
-    return app
+            except DownloadCancelled:
+                raise
+            except (urllib.error.HTTPError,) as e:
+                if e.code in (400, 401, 403, 404, 410, 416) or attempt + 1 >= attempts:
+                    raise
+                delay = DOWNLOAD_RETRY_BACKOFF[min(attempt, len(DOWNLOAD_RETRY_BACKOFF) - 1)]
+                log.info("update: download HTTP %s (attempt %d/%d), retrying in %.1f s",
+                         e.code, attempt + 1, attempts, delay)
+                _emit_phase("retrying")
+                _sleep_cancelable(delay, cancel, sleep)
+                _emit_phase("downloading")
+            except (OSError, http.client.HTTPException) as e:
+                if attempt + 1 >= attempts:
+                    raise
+                delay = DOWNLOAD_RETRY_BACKOFF[min(attempt, len(DOWNLOAD_RETRY_BACKOFF) - 1)]
+                log.info("update: download interrupted (%s, attempt %d/%d, %d bytes kept), retrying in %.1f s",
+                         e, attempt + 1, attempts, done, delay)
+                _emit_phase("retrying")
+                _sleep_cancelable(delay, cancel, sleep)
+                _emit_phase("downloading")
+
+        _check_cancel()
+        _emit_phase("verifying")
+        if rel.zip_size and done != rel.zip_size:
+            raise ValueError(f"download incomplete: {done} of {rel.zip_size} bytes")
+        if rel.sha256 and sha.hexdigest() != rel.sha256:
+            raise ValueError("download damaged: SHA-256 does not match the release")
+        _check_cancel()
+        _emit_phase("unpacking")
+        app = unpack(zip_path, os.path.join(dest_dir, "new"))
+        _remove(zip_path)
+        if progress is not None:
+            progress(100)
+        if on_detail is not None:
+            on_detail(total or done, total or done, speed_bps)
+        return app
+    except DownloadCancelled:
+        _remove(dest_dir)
+        raise
+
+
+_REAL_DOWNLOAD = download
 
 
 def unpack(zip_path: str, dest: str) -> str:
@@ -328,7 +470,7 @@ def wait_for_exit(pid: int, timeout: float = WAIT_EXIT_S) -> None:
     if not pid or sys.platform != "win32":
         return
     import ctypes
-    k = ctypes.windll.kernel32
+    k = ctypes.WinDLL("kernel32")
     k.OpenProcess.restype = ctypes.c_void_p
     k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
     k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]

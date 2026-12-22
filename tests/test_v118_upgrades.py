@@ -431,5 +431,220 @@ class WorkerResilienceAndWin32IsolationTests(unittest.TestCase):
         self.assertTrue(any("simulated anim quiet failure" in line for line in logs.output))
 
 
+class InAppUpdaterUpgradeTests(unittest.TestCase):
+    """Tests for v1.18.3: resilient download (retry/resume/cancel), acrylic updater UI, and instant wake."""
+
+    def _make_zip(self, files):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for name, data in files.items():
+                z.writestr("HaloBattery/" + name, data)
+        return buf.getvalue()
+
+    def test_download_retries_and_resumes_with_http_206(self):
+        import hashlib
+        import io
+        import tempfile
+        import shutil
+        from halo import updates
+
+        payload = self._make_zip({"HaloBattery.exe": b"A" * 2048, "_internal/mod.pyd": b"B" * 4096})
+        sha = hashlib.sha256(payload).hexdigest()
+        rel = updates.Release("1.18.3", "https://example.invalid/rel",
+                              zip_url="https://example.invalid/HaloBattery-1.18.3-personal.zip",
+                              zip_size=len(payload), sha256=sha)
+        split = len(payload) // 2
+        seen_ranges = []
+        phases = []
+        details = []
+
+        class FlakyResp:
+            def __init__(self, data, status, fail_after=None):
+                self._buf = io.BytesIO(data)
+                self.status = status
+                self.headers = {"Content-Length": str(len(data))}
+                self._fail_after = fail_after
+                self._read = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                if self._fail_after is not None and self._read >= self._fail_after:
+                    raise ConnectionResetError("connection reset mid-stream")
+                chunk = self._buf.read(min(n, 512))
+                self._read += len(chunk)
+                return chunk
+
+        def fake_opener(req, timeout=30):
+            rng = req.get_header("Range")
+            seen_ranges.append(rng)
+            if rng is None:
+                return FlakyResp(payload, 200, fail_after=split)
+            start = int(rng.split("=")[1].rstrip("-"))
+            return FlakyResp(payload[start:], 206)
+
+        tmp = tempfile.mkdtemp()
+        try:
+            app_dir = updates.download(
+                rel, os.path.join(tmp, "stage"), "1.18.2",
+                opener=fake_opener, on_phase=phases.append,
+                on_detail=lambda d, t, s: details.append((d, t)),
+                sleep=lambda s: None,
+            )
+            self.assertTrue(os.path.isfile(os.path.join(app_dir, "HaloBattery.exe")))
+            self.assertEqual(len(seen_ranges), 2)
+            self.assertIsNone(seen_ranges[0])
+            self.assertTrue(seen_ranges[1].startswith("bytes="))
+            self.assertIn("retrying", phases)
+            self.assertIn("verifying", phases)
+            self.assertIn("unpacking", phases)
+            self.assertEqual(details[-1][0], len(payload))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_download_cancel_aborts_and_cleans_staging(self):
+        import io
+        import shutil
+        import tempfile
+        from halo import updates
+
+        payload = self._make_zip({"HaloBattery.exe": b"X" * 4096})
+        rel = updates.Release("1.18.3", "https://example.invalid/rel",
+                              zip_url="https://example.invalid/HaloBattery-1.18.3-personal.zip",
+                              zip_size=len(payload))
+        cancel = threading.Event()
+
+        class CancelResp:
+            status = 200
+            headers = {"Content-Length": str(len(payload))}
+
+            def __init__(self):
+                self._buf = io.BytesIO(payload)
+                self._calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                self._calls += 1
+                if self._calls == 2:
+                    cancel.set()
+                return self._buf.read(256)
+
+        tmp = tempfile.mkdtemp()
+        stage = os.path.join(tmp, "stage")
+        try:
+            with self.assertRaises(updates.DownloadCancelled):
+                updates.download(rel, stage, "1.18.2", opener=lambda req, timeout=30: CancelResp(),
+                                 cancel=cancel, sleep=lambda s: None)
+            self.assertFalse(os.path.exists(stage))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_updater_ui_fits_all_resolutions_states_and_renders_progress_bars(self):
+        from halo import updater_ui
+        envs = [
+            ((0, 0, 1280, 680), 1.0),
+            ((0, 0, 1366, 718), 1.25),
+            ((0, 0, 1920, 996), 1.75),
+            ((0, 0, 3840, 2016), 3.0),
+            ((0, 0, 1080, 1812), 2.25),
+        ]
+        for work, scale in envs:
+            for st in ("checking", "up_to_date", "available", "downloading", "retrying", "verifying", "error"):
+                w, h, nh = updater_ui.fit_dialog_size(work, scale, st, has_notes=(st == "available"))
+                self.assertLessEqual(w, work[2] - work[0], f"{work}@{scale}/{st}")
+                self.assertLessEqual(h, work[3] - work[1], f"{work}@{scale}/{st}")
+                if st == "available":
+                    self.assertGreater(nh, 0)
+        for light in (False, True):
+            det = updater_ui.render_progress_bar(320, 12, 0.64, light, shimmer_phase=0.4, dpi_scale=1.5)
+            ind = updater_ui.render_progress_bar(320, 12, None, light, indeterminate_phase=0.3, dpi_scale=2.0)
+            self.assertEqual(det.size, (320, 12))
+            self.assertEqual(ind.size, (320, 12))
+            pal = updater_ui._palette(light, accent_override=(0, 120, 212))
+            bg = pal["base_rgb"]
+            for key in ("text", "muted", "ok", "err"):
+                fg = updater_ui._hex_rgb(pal[key])
+                # Relative luminance contrast must pass WCAG AA (>= 4.5:1)
+                def _lum(rgb):
+                    vals = [(c / 255.0) / 12.92 if (c / 255.0) <= 0.03928 else (((c / 255.0) + 0.055) / 1.055) ** 2.4 for c in rgb]
+                    return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+                l1, l2 = _lum(fg), _lum(bg)
+                cr = (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+                self.assertGreaterEqual(cr, 4.5, f"light={light} key={key} cr={cr:.2f}")
+
+    def test_update_loop_wakes_immediately_on_manual_check(self):
+        app = make_app({"update_check": False})
+        app.stop_evt = threading.Event()
+        app.update_wake = threading.Event()
+        app.update_manual = False
+        app.after_update = lambda: None
+        checked = []
+
+        def fake_check(manual=False):
+            checked.append(manual)
+            app.stop_evt.set()
+            app.update_wake.set()
+
+        app.check_update = fake_check
+        t = threading.Thread(target=app.update_loop, daemon=True)
+        t.start()
+        app.check_update_now()
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive(), "update_loop must not block 30s on manual check")
+        self.assertEqual(checked, [True])
+
+    def test_main_flyout_has_check_updates_entry_and_hides_when_offer_shown(self):
+        app = make_app({"language": "zh-CN"})
+        menu = app.build_menu(None)
+        rows = flyout.build_rows(menu)
+        texts = [r.text for r in rows if r.kind == "item"]
+        self.assertIn("检查更新…", texts)
+
+        from halo import updates
+        app.update = updates.Release("99.0.0", "https://example.invalid")
+        rows2 = flyout.build_rows(app.build_menu(None))
+        texts2 = [r.text for r in rows2 if r.kind == "item"]
+        self.assertNotIn("检查更新…", texts2)
+        self.assertTrue(any("99.0.0" in t for t in texts2))
+
+    def test_install_update_shows_error_in_open_dialog_without_hijacking_browser(self):
+        from halo import updates
+        app = make_app()
+        app.update_progress = 0
+        app.update_lock = threading.Lock()
+        app.install_ok = True
+        app.update = updates.Release("99.0.0", "https://example.invalid", zip_url="https://example.invalid/z.zip")
+        app.opened = []
+        app.open_update = lambda: app.opened.append(True)
+        app.refresh_menus = lambda: None
+        app.notify_any = lambda *a, **k: None
+
+        events = []
+
+        class FakeDlg:
+            is_open = True
+
+            def update(self, **kw):
+                events.append(kw)
+
+        app.update_dialog = FakeDlg()
+        with mock.patch.object(hb, "save_config", lambda cfg: None), \
+                mock.patch.object(hb.updates, "download", side_effect=OSError("timed out")):
+            app.install_update()
+        self.assertEqual(app.opened, [])
+        self.assertTrue(any(e.get("state") == "error" and "timed out" in e.get("error", "") for e in events))
+
+
 if __name__ == "__main__":
     unittest.main()

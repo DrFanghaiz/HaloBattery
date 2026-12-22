@@ -44,7 +44,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 APP_NAME = "HaloBattery"
 APP_TITLE = "Halo Battery"
-VERSION = "1.18.2"
+VERSION = "1.18.3"
 PRETEND_VERSION = ""             # --pretend-version 1.0.0: test the updater with a built copy
 LEGACY_NAME = "BatteryTray"      # the app's previous name (settings and autostart are migrated)
 
@@ -179,6 +179,7 @@ from providers import DeviceStatus, hidlist  # noqa: E402
 
 _LAZY_EXTRAS = {
     "whatsnew": ("halo.whatsnew", None),
+    "updater_ui": ("halo.updater_ui", None),
     "BluetoothWatcher": ("providers.bluetooth", "BluetoothWatcher"),
     "JBL_PROBE_LISTEN_S": ("providers.jbl", "PROBE_LISTEN_S"),
 }
@@ -1622,6 +1623,8 @@ class App:
         self.update_wake = threading.Event()  # "check for updates now"
         self.update_manual = False            # the check was asked for from the menu
         self.update_progress: Optional[int] = None   # percent while the update downloads
+        self.update_cancel: Optional[threading.Event] = None
+        self.update_dialog = None
         self.update_lock = threading.Lock()   # one check or install at a time
         self.install_ok, self.install_why = updates.can_install(
             bool(getattr(sys, "frozen", False)), BASE_DIR)
@@ -2012,7 +2015,7 @@ class App:
                  checked=lambda it: autostart_enabled()),
             Item(tr("preferences.updates"), toggle("update_check"),
                  checked=lambda it: self.cfg.get("update_check", True)),
-            Item(tr("preferences.check_now"), lambda i, it: self.check_update_now()),
+            Item(tr("preferences.check_now"), lambda i, it: self.open_updater(check=True)),
         )
 
         prefs_item = Item(tr("menu.preferences"), preferences)
@@ -2024,6 +2027,8 @@ class App:
         diag_item = Item(tr("menu.diagnostics"), lambda i, it: self.request_diag())
         diag_item.flyout_before = [
             Item(tr("menu.stats"), lambda i, it: self.show_stats(owner)),
+            Item(tr("menu.check_updates"), lambda i, it: self.open_updater(check=True),
+                 visible=lambda it: self.update is None),
         ]
 
         return Menu(
@@ -3072,29 +3077,97 @@ class App:
         if self.cfg.get("update_check", True) and updates.is_newer(seen, VERSION):
             self.update = updates.Release(seen, self.cfg.get("update_url") or updates.RELEASES_URL)
         self.after_update()
-        if self.stop_evt.wait(30):               # let the icons come up first
-            return
-        staging = self.cfg.pop("update_staging", None)
-        if getattr(sys, "frozen", False):            # never in a source folder
-            updates.cleanup(BASE_DIR, staging)
+        # Let icons come up first, unless the user explicitly clicks "Check for updates"
+        self.update_wake.wait(30)
+        cleaned = False
         while not self.stop_evt.is_set():
-            # cleared before the check: a click on "Check for updates now" during the
-            # check wakes the next round instead of being lost
-            self.update_wake.clear()
             try:
-                last = float(self.cfg.get("update_last", 0) or 0)
-            except (TypeError, ValueError):      # a hand-edited settings file: check now
-                last = 0.0
-            manual, self.update_manual = self.update_manual, False
-            if manual or (self.cfg.get("update_check", True)
-                          and time.time() - last >= updates.CHECK_EVERY):
-                self.check_update(manual)
-            self.update_wake.wait(3600 if self.cfg.get("update_check", True) else None)
+                if not cleaned:
+                    cleaned = True
+                    staging = self.cfg.pop("update_staging", None)
+                    if getattr(sys, "frozen", False):            # never in a source folder
+                        updates.cleanup(BASE_DIR, staging)
+                # cleared before the check: a click on "Check for updates now" during the
+                # check wakes the next round instead of being lost
+                self.update_wake.clear()
+                try:
+                    last = float(self.cfg.get("update_last", 0) or 0)
+                except (TypeError, ValueError):      # a hand-edited settings file: check now
+                    last = 0.0
+                manual, self.update_manual = self.update_manual, False
+                if manual or (self.cfg.get("update_check", True)
+                              and time.time() - last >= updates.CHECK_EVERY):
+                    self.check_update(manual)
+                self.update_wake.wait(3600 if self.cfg.get("update_check", True) else None)
+            except Exception:
+                log.exception("update")
+                if self.stop_evt.wait(5.0):
+                    return
 
     def check_update_now(self) -> None:
         """Menu: "Check for updates now", whether or not the daily check is on."""
         self.update_manual = True
         self.update_wake.set()
+
+    def _sync_updater_ui(self, **fields) -> None:
+        dlg = getattr(self, "update_dialog", None)
+        if dlg is not None and dlg.is_open:
+            dlg.update(**fields)
+
+    def _on_updater_closed(self) -> None:
+        self.update_dialog = None
+        self._on_ui_closed()
+
+    def open_updater(self, *, check: bool = True, auto_install: bool = False) -> None:
+        """Open the Windows 11 acrylic updater dialog (or fall back to headless check)."""
+        host = getattr(self, "flyout", None)
+        if host is None and sys.platform == "win32":
+            host = getattr(self, "flyout_dialogs", None)
+            if host is None:
+                host = self.flyout_dialogs = flyout.FlyoutHost()
+        if host is None:
+            if auto_install:
+                self._begin_download()
+            elif check:
+                self.check_update_now()
+            return
+        from halo import updater_ui as _updater_ui
+        lang = self.cfg.get("language", "en")
+        ctrl = _updater_ui.show(
+            host, current_version=VERSION,
+            install_ok=bool(getattr(self, "install_ok", False)),
+            install_why=str(getattr(self, "install_why", "")),
+            language=lang,
+            on_check=self.check_update_now,
+            on_install=self._begin_download,
+            on_cancel=self.cancel_update,
+            on_open_url=self.open_update,
+            on_close=self._on_updater_closed,
+        )
+        if ctrl is None:
+            if auto_install:
+                self._begin_download()
+            elif check:
+                self.check_update_now()
+            return
+        self.update_dialog = ctrl
+        if getattr(self, "update_progress", None) is not None and self.update is not None:
+            ctrl.update(state="downloading", release=self.update, progress=self.update_progress,
+                        total_bytes=self.update.zip_size)
+        elif auto_install and self.update is not None and getattr(self, "install_ok", False):
+            ctrl.update(state="downloading", release=self.update, progress=0, done_bytes=0,
+                        total_bytes=self.update.zip_size, speed_bps=0.0)
+            self._begin_download()
+        elif not check and self.update is not None:
+            ctrl.update(state="available", release=self.update)
+        else:
+            ctrl.update(state="checking", error="")
+            self.check_update_now()
+
+    def cancel_update(self) -> None:
+        evt = getattr(self, "update_cancel", None)
+        if evt is not None:
+            evt.set()
 
     def notify_update(self, key: str, **params) -> None:
         # English for logs; translate at delivery if held while gaming.
@@ -3108,6 +3181,7 @@ class App:
             log.info("update check failed: %s", e)   # offline, rate limit: try again later
             self.cfg["update_last"] = time.time() - updates.CHECK_EVERY + 3 * 3600
             save_config(self.cfg)
+            self._sync_updater_ui(state="error", error=str(e), release=None)
             if manual:
                 self.notify_update("notification.update_check_failed", error=str(e))
             return
@@ -3117,6 +3191,9 @@ class App:
             log.info("update available: v%s (running v%s)", rel.version, VERSION)
             self.update = rel
             self.refresh_menus()
+            self._sync_updater_ui(state="available", release=rel,
+                                  install_ok=bool(getattr(self, "install_ok", False)),
+                                  install_why=str(getattr(self, "install_why", "")))
             if manual or self.cfg.get("update_notified") != rel.version:
                 self.cfg["update_notified"] = rel.version
                 self.notify_any(update_text(rel.version, self.install_ok), f"{APP_TITLE} update", kind="update",
@@ -3124,11 +3201,19 @@ class App:
         else:
             self.update = None
             self.refresh_menus()
+            self._sync_updater_ui(state="up_to_date", release=None)
             if manual:
                 self.notify_update("notification.update_current", version=VERSION)
         save_config(self.cfg)
 
     # ---------------- installing an update
+    def _begin_download(self) -> None:
+        if self.update_progress is not None:
+            return                                   # already downloading
+        self.update_progress = 0
+        self.update_cancel = threading.Event()
+        threading.Thread(target=self.install_update, name="update-install", daemon=True).start()
+
     def start_update(self) -> None:
         """Menu: "Update to vX.Y.Z". The built app downloads and installs it; from
         source, or in a folder it cannot write to, the release page opens instead."""
@@ -3136,13 +3221,16 @@ class App:
             log.info("update: opening the release page (%s)", self.install_why)
             self.open_update()
             return
-        if self.update_progress is not None:
-            return                                   # already downloading
-        self.update_progress = 0
-        threading.Thread(target=self.install_update, daemon=True).start()
+        if getattr(self, "flyout", None) is not None:
+            self.open_updater(check=False, auto_install=True)
+            return
+        self._begin_download()
 
     def install_update(self) -> None:
         rel = self.update
+        cancel = getattr(self, "update_cancel", None)
+        if cancel is None:
+            cancel = self.update_cancel = threading.Event()
         try:
             with self.update_lock:
                 if rel is None or not rel.zip_url:   # only the version is known (the last check)
@@ -3150,9 +3238,18 @@ class App:
                     if not updates.is_newer(rel.version, VERSION):
                         raise ValueError(f"v{VERSION} is already the latest version")
                     self.update = rel
+                self._sync_updater_ui(state="downloading", release=rel, progress=0,
+                                      done_bytes=0, total_bytes=rel.zip_size, speed_bps=0.0, error="")
                 self.notify_update("notification.update_downloading", version=rel.version)
                 staging = updates.staging_dir()
-                new_app = updates.download(rel, staging, VERSION, progress=self._update_progress)
+                if updates.download is updates._REAL_DOWNLOAD:
+                    new_app = updates.download(
+                        rel, staging, VERSION, progress=self._update_progress,
+                        cancel=cancel, on_detail=self._update_detail, on_phase=self._update_phase,
+                    )
+                else:
+                    new_app = updates.download(rel, staging, VERSION, progress=self._update_progress)
+                self._sync_updater_ui(state="installing", progress=100)
                 self.cfg.update(update_from=VERSION, update_staging=staging,
                                 whats_new_notes={"version": rel.version, "notes": rel.notes,
                                                  "url": rel.url, "date": rel.published})
@@ -3161,17 +3258,37 @@ class App:
                 runner = updates.prepare_runner(BASE_DIR, staging)
                 updates.start_detached(
                     updates.finish_command(runner, new_app, BASE_DIR, os.getpid()), cwd=runner)
+        except updates.DownloadCancelled:
+            log.info("update: download cancelled")
+            self.update_progress = None
+            self.update_cancel = None
+            self.refresh_menus()
+            return
         except Exception as e:
             log.warning("update failed: %s", e)
             self.update_progress = None
+            self.update_cancel = None
             self.refresh_menus()
             self.notify_update("notification.update_failed", error=str(e))
-            self.open_update()
+            dlg = getattr(self, "update_dialog", None)
+            if dlg is not None and dlg.is_open:
+                dlg.update(state="error", error=str(e), release=rel)
+            else:
+                self.open_update()
             return
+        self.update_cancel = None
         self.quit()                                  # the runner waits for this exit
 
     def _update_progress(self, pct: int) -> None:
         self.update_progress = pct
+        self._sync_updater_ui(progress=pct)
+
+    def _update_detail(self, done: int, total: int, speed_bps: float) -> None:
+        pct = min(99, done * 100 // total) if total > 0 else (self.update_progress or 0)
+        self._sync_updater_ui(done_bytes=done, total_bytes=total, speed_bps=speed_bps, progress=pct)
+
+    def _update_phase(self, phase: str) -> None:
+        self._sync_updater_ui(state=phase)
 
     # ---------------- after an update: "What's new"
     def after_update(self) -> None:

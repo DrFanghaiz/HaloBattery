@@ -6,6 +6,15 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.3] - 2026-12-22
+
+### Added
+- **Windows 11 acrylic in-app updater window**: clicking the new top-level `Check for updates…` entry in the tray Flyout (or `Update to vX.Y.Z` when an update is ready) now opens a dedicated acrylic updater dialog with live checking feedback, scrollable release notes, a smooth anti-aliased download progress bar with MB/s speed telemetry, one-click Cancel, and inline error details with Retry / Release Page actions across all 6 locales.
+
+### Changed
+- **Resilient download with automatic retry and HTTP Range resume**: `halo/updates.py` now retries transient network disconnects/timeouts up to 3 times and seamlessly resumes partial downloads via HTTP `Range` (`206 Partial Content`) when supported, cleaning up staging files immediately on cancellation.
+- **Instant manual update checks after startup**: `App.update_loop()` now wakes immediately when the user triggers a manual check instead of waiting out the initial 30-second startup delay.
+
 ## [1.18.2] - 2026-12-22
 
 ### Fixed
