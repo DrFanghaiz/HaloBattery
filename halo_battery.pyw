@@ -2049,19 +2049,22 @@ class App:
             Item(tr("menu.exit", version=VERSION), lambda i, it: self.quit()),
         )
 
-    def show_stats(self, owner: Optional[DeviceIcon] = None) -> None:
-        """Open the acrylic Battery Statistics & History window."""
+    def _stats_snapshot(self, lang):
         with self.lock:
-            live = [ic.status for ic in list(self.icons.values()) if getattr(ic, "status", None) is not None]
-            selected_key = owner.status.key if (owner and owner.status) else (live[0].key if live else None)
-            lang = self.cfg.get("language", "en")
-            entries = stats.summarize_devices(
+            live = [ic.status for ic in self.icons.values() if getattr(ic, "status", None) is not None]
+            return stats.summarize_devices(
                 self.history, live,
                 display_name_fn=self.display_name,
                 color_kind_fn=self.state_color_kind,
                 time_left_fn=lambda st: self.time_left_text(st, language=lang),
                 language=lang,
             )
+
+    def show_stats(self, owner: Optional[DeviceIcon] = None) -> None:
+        """Open the acrylic Battery Statistics & History window."""
+        lang = self.cfg.get("language", "en")
+        selected_key = owner.status.key if owner and owner.status else None
+        entries = self._stats_snapshot(lang)
         host = getattr(self, "flyout", None)
         if host is None:
             host = getattr(self, "flyout_dialogs", None)
@@ -2673,6 +2676,7 @@ class App:
 
         self.show_placeholder(not self.icons)
         self.history.save()
+        stats.refresh_if_open(self._stats_snapshot)
 
     def show_placeholder(self, show: bool) -> None:
         """The "no devices" icon. It is made once and after that only shown or hidden.

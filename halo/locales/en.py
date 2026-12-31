@@ -258,4 +258,5 @@ MESSAGES = {
     "updater.phase.verifying": "Verifying SHA-256 checksum…",
     "updater.phase.unpacking": "Unpacking v{version}…",
     "updater.phase.installing": "Preparing to restart and install…",
+    "stats.last": "Last reading",
 }

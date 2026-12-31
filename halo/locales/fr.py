@@ -260,4 +260,5 @@ MESSAGES = {
     "updater.phase.verifying": "Vérification SHA-256…",
     "updater.phase.unpacking": "Extraction de v{version}…",
     "updater.phase.installing": "Préparation du redémarrage…",
+    "stats.last": "Dernier relevé",
 }

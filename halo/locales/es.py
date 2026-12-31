@@ -273,4 +273,5 @@ MESSAGES = {
     "updater.phase.verifying": "Verificando suma SHA-256…",
     "updater.phase.unpacking": "Descomprimiendo v{version}…",
     "updater.phase.installing": "Preparando reinicio e instalación…",
+    "stats.last": "Última lectura",
 }

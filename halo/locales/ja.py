@@ -263,4 +263,5 @@ MESSAGES = {
     "updater.phase.verifying": "SHA-256 を検証中…",
     "updater.phase.unpacking": "v{version} を展開中…",
     "updater.phase.installing": "再起動してインストールする準備中…",
+    "stats.last": "前回の記録",
 }

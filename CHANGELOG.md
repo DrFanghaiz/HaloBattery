@@ -6,6 +6,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Keep user backups during updates. Retry incomplete downloads even when the connection ends without an error.
+- Show the last known reading for offline devices without a live forecast. Exclude zero-duration archives from cycle totals.
+
+### Changed
+- Refresh open statistics on the normal polling schedule. Cache the chart and use Pillow to blend tray and chart images.
+- Preserve charging and connectivity transitions between regular samples.
+
 ## [1.18.4] - 2026-12-22
 
 ### Fixed

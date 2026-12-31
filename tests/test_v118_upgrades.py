@@ -166,6 +166,26 @@ class StatsModuleTests(HideRenameTestCase):
         self.assertIn("Ninjutso Sora V3", txt)
         self.assertIn("93%", txt)
 
+    def test_disconnected_summary_uses_real_reading_and_has_no_forecast(self):
+        h = self._history_with_cycles()
+        key = "ninjutso-v3"
+        last = h.devices[key]["seen"]
+        h.record(key, 93, False, False, last + 600)
+        entry, = stats.summarize_devices(h)
+        self.assertEqual(entry["seen"], last)
+        self.assertEqual(entry["level"], 93)
+        self.assertEqual(entry["time_left_text"], "")
+        self.assertIn("Last reading", stats.format_device_summary(entry))
+
+    def test_zero_length_plug_cycle_preserved_but_not_counted(self):
+        h = history.History()
+        h.record("m", 100, False, True, 1000)
+        h.record("m", 100, True, True, 1010)
+        entry, = stats.summarize_devices(h)
+        self.assertEqual(len(h.devices["m"]["cycles"]), 1)
+        self.assertEqual(entry["cycle_count"], 0)
+        self.assertEqual(entry["cycles"], [])
+
     def test_sparkline_points_and_caption(self):
         h = self._history_with_cycles()
         pts = stats.sparkline_points(h.devices["ninjutso-v3"])

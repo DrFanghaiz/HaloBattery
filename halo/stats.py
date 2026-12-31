@@ -117,7 +117,7 @@ def format_sparkline_caption(points: Sequence[Tuple[float, int, int]]) -> str:
 
 
 def _cycle_row(samples: Sequence, use_s: float, end_ts: Optional[float], *, is_current: bool) -> Optional[dict]:
-    if not samples and use_s <= 0:
+    if (not samples and use_s <= 0) or (not is_current and use_s <= 0):
         return None
     start_lvl = int(samples[0][1]) if samples else None
     end_lvl = int(samples[-1][1]) if samples else None
@@ -149,6 +149,9 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
     for key in all_keys:
         st = live_map.get(key)
         hd = hist_devs.get(key) if isinstance(hist_devs.get(key), dict) else {}
+        reading = hd.get("reading")
+        if not reading:
+            reading = next((pt[:2] for pt in reversed(hd.get("points", [])) if pt[3]), None)
         if st is not None:
             name = display_name_fn(st) if display_name_fn else st.name
             level = st.level
@@ -157,7 +160,7 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
             transport = getattr(st, "transport", "") or hd.get("transport", "")
             c_kind = color_kind_fn(st) if color_kind_fn else (
                 "inactive" if not online else ("charging" if charging else "normal"))
-            left_txt = time_left_fn(st) if time_left_fn else ""
+            left_txt = time_left_fn(st) if time_left_fn and online and not charging else ""
         else:
             name = str(hd.get("model") or key)
             pts_raw = hd.get("points") or []
@@ -168,14 +171,10 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
             transport = str(hd.get("transport") or "")
             c_kind = "inactive"
             left_txt = ""
-            if level is not None and hasattr(history_obj, "seconds_left_range"):
-                b = history_obj.seconds_left_range(key, level)
-                if b is not None:
-                    left_txt = i18n.format_left_range(b[0], b[1], language=language)
-                else:
-                    s = history_obj.seconds_left(key, level)
-                    if s is not None:
-                        left_txt = i18n.format_left(s, language=language)
+        if not online:
+            charging = False
+            if reading:
+                level = reading[1]
 
         rate_s = history_obj.rate(key) if hasattr(history_obj, "rate") else None
         rate_h = (rate_s * 3600.0) if (rate_s is not None and rate_s > 0) else None
@@ -225,8 +224,8 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
             "use_hours": use_s / 3600.0,
             "sample_count": len(samples),
             "point_count": len(hd.get("points") or ()),
-            "cycle_count": len(archived),
-            "seen": hd.get("seen"),
+            "cycle_count": sum(not row["is_current"] for row in cycle_rows),
+            "seen": reading[0] if reading else None,
             "chart_points": chart_pts,
             "cycles": cycle_rows,
         })
@@ -239,7 +238,10 @@ def format_device_summary(entry: dict, language: str = "en") -> str:
     lvl = f"{entry['level']}%" if entry.get("level") is not None else "--"
     rate = f"{entry['rate_per_hour']:.2f} %/h" if entry.get("rate_per_hour") is not None else "--"
     left = entry.get("time_left_text") or "--"
-    lines.append(f"  {i18n.translate('stats.metric.level', language=language)}: {lvl}")
+    label = "stats.metric.level" if entry["online"] else "stats.last"
+    if not entry["online"] and entry.get("seen"):
+        lvl += datetime.datetime.fromtimestamp(entry["seen"]).strftime("  %Y-%m-%d %H:%M")
+    lines.append(f"  {i18n.translate(label, language=language)}: {lvl}")
     lines.append(f"  {i18n.translate('stats.metric.rate', language=language)}: {rate}")
     lines.append(f"  {i18n.translate('stats.metric.left', language=language)}: {left}")
     lines.append(f"  {i18n.translate('stats.cycles_count', language=language, n=entry.get('cycle_count', 0))}"
@@ -426,22 +428,7 @@ def render_history_chart(width: int, height: int,
     c = whatsnew.colours(light)
     _, kr, kg, kb = flyout.parse_argb(c["key"])
     key_rgb = (kr, kg, kb)
-    out = Image.new("RGB", (w, h), key_rgb)
-    src = small.load()
-    dst = out.load()
-    for y in range(h):
-        for x in range(w):
-            pr, pg, pb, pa = src[x, y]
-            if pa == 0:
-                continue
-            k = pa / 255.0
-            mr = round(pr * k + base[0] * (1.0 - k))
-            mg = round(pg * k + base[1] * (1.0 - k))
-            mb = round(pb * k + base[2] * (1.0 - k))
-            if (mr, mg, mb) == key_rgb:
-                mb = mb - 1 if mb > 0 else mb + 1
-            dst[x, y] = (mr, mg, mb)
-    return out
+    return flyout.composite_over_key(small, base, key_rgb)
 
 
 # ------------------------------------------------------------------ acrylic window
@@ -469,7 +456,7 @@ class _StatsDialog:
             # Ensure WCAG AA >= 4.5:1 on both acrylic panel and KPI card surfaces
             self.c["muted"] = flyout.over("#B81A1A1A", self.c["base_rgb"])
         self.win = self.catcher = self.canvas = None
-        self.images: list = []
+        self._photo = self._chart_key = None
         self.tab_boxes: List[Tuple[int, int, int, int]] = []
         self.btn_boxes: Dict[str, Tuple[int, int, int, int]] = {}
         self.hover: Optional[str] = None
@@ -673,7 +660,6 @@ class _StatsDialog:
         if cv is None:
             return
         cv.delete("all")
-        self.images.clear()
         self.tab_boxes.clear()
         self.btn_boxes.clear()
         c = self.c
@@ -728,6 +714,8 @@ class _StatsDialog:
         lvl_col = flyout.bar_colour(e["color_kind"], self.light) if e["color_kind"] != "normal" else c["text"]
         lvl_sub = e["transport"] or (self._tr("state.charging", state="") if e["charging"] else (
             datetime.datetime.fromtimestamp(e["seen"]).strftime("%m-%d %H:%M") if e.get("seen") else ""))
+        if not e["online"]:
+            lvl_sub = datetime.datetime.fromtimestamp(e["seen"]).strftime("%m-%d %H:%M") if e["seen"] else "--"
         rate_str = f"{e['rate_per_hour']:.2f}" if e["rate_per_hour"] is not None else "--"
         rate_unit = "%/h" if e["rate_per_hour"] is not None else ""
         rate_sub = self._tr("stats.current_use", hours=f"{e['use_hours']:.1f}")
@@ -735,7 +723,7 @@ class _StatsDialog:
         left_sub = self._tr("stats.cycles_count", n=e["cycle_count"])
 
         cards = (
-            (self._tr("stats.metric.level"), lvl_str, lvl_unit, lvl_col, lvl_sub),
+            (self._tr("stats.metric.level" if e["online"] else "stats.last"), lvl_str, lvl_unit, lvl_col, lvl_sub),
             (self._tr("stats.metric.rate"), rate_str, rate_unit, c["text"], rate_sub),
             (self._tr("stats.metric.left"), left_raw, "", c["text"], left_sub),
         )
@@ -799,17 +787,16 @@ class _StatsDialog:
         chart_h = self.chart_h or self.px(CHART_H)
         y_lbl_w = self.f_small.measure("100%") + self.px(6)
         pad_l_px = y_lbl_w + self.px(8)
-        try:
+        chart_key = (e["key"], chart_w, chart_h, pad_l_px, self.light, e["color_kind"], pts)
+        if chart_key != self._chart_key:
             from PIL import ImageTk
             pil_chart = render_history_chart(
                 chart_w, chart_h, pts, e["color_kind"], self.light,
                 dpi_scale=self.scale, pad_left_px=pad_l_px,
             )
-            photo = ImageTk.PhotoImage(pil_chart, master=self.win)
-            self.images.append(photo)
-            cv.create_image(pad, y, image=photo, anchor="nw")
-        except Exception:
-            flyout.rounded_rect(cv, pad, y, pad + chart_w, y + chart_h, self.px(8), card_bg)
+            self._photo = ImageTk.PhotoImage(pil_chart, master=self.win)
+            self._chart_key = chart_key
+        cv.create_image(pad, y, image=self._photo, anchor="nw")
         # Native-font 100% / 50% / 0% reference labels aligned directly to the chart gridlines
         pad_tb = self.px(12)
         plot_h = max(self.px(16), chart_h - pad_tb * 2)
@@ -1016,24 +1003,27 @@ class _StatsDialog:
             if 0 <= idx < len(self.entries) and idx != self.selected:
                 self.selected = idx
                 self.table_scroll = 0
-                old_w, old_h = self.w, self.h
-                self._refresh_layout()
-                wl, wt, wr, wb = self.work
-                self.x = max(wl, min(self.x, wr - self.w))
-                self.y = max(wt, min(self.y, wb - self.h))
-                if (self.w, self.h) != (old_w, old_h):
-                    geo = f"{self.w}x{self.h}+{self.x}+{self.y}"
-                    self.win.geometry(geo)
-                    self.canvas.configure(width=self.w, height=self.h)
-                    if self.catcher is not None:
-                        self.catcher.geometry(geo)
-                self.draw()
+                self._resize_and_draw()
+
+    def _resize_and_draw(self):
+        old_size = (self.w, self.h)
+        self._refresh_layout()
+        if (self.w, self.h) != old_size:
+            wl, wt, wr, wb = self.work
+            self.x = max(wl, min(self.x, wr - self.w))
+            self.y = max(wt, min(self.y, wb - self.h))
+            geo = f"{self.w}x{self.h}+{self.x}+{self.y}"
+            self.win.geometry(geo)
+            self.canvas.configure(width=self.w, height=self.h)
+            if self.catcher is not None:
+                self.catcher.geometry(geo)
+        self.draw()
 
     def close(self) -> None:
         global _ACTIVE_DIALOG
         if _ACTIVE_DIALOG is self:
             _ACTIVE_DIALOG = None
-        self.images.clear()
+        self._photo = self._chart_key = None
         for t in (self.win, self.catcher):
             if t is not None:
                 try:
@@ -1046,6 +1036,23 @@ class _StatsDialog:
                 self.on_close()
             except Exception:
                 pass
+
+
+def refresh_if_open(snapshot):
+    """Refresh on the existing poll, with all widget access on the Tk thread."""
+    dialog = _ACTIVE_DIALOG
+    if dialog is None:
+        return
+
+    def refresh():
+        if dialog is not _ACTIVE_DIALOG:
+            return
+        key = dialog.entries[dialog.selected]["key"] if dialog.entries else None
+        dialog.entries = snapshot(dialog.language)
+        dialog.selected = next((i for i, e in enumerate(dialog.entries) if e["key"] == key), 0)
+        dialog._resize_and_draw()
+
+    dialog.host.call(refresh)
 
 
 def show(host: flyout.FlyoutHost, entries: List[dict], *,

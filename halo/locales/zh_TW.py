@@ -263,4 +263,5 @@ MESSAGES = {
     "updater.phase.verifying": "正在驗證 SHA-256 完整性…",
     "updater.phase.unpacking": "正在解壓縮 v{version}…",
     "updater.phase.installing": "正在準備重新啟動並安裝…",
+    "stats.last": "上次讀數",
 }
