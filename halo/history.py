@@ -20,6 +20,7 @@ restart of the app or of Windows.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from typing import Dict, List, Optional
@@ -99,7 +100,12 @@ class History:
                                        "transport": str(c.get("transport") or "")})
                     except (AttributeError, OverflowError, TypeError, ValueError):
                         continue
-                entry = {"use": float(d.get("use", 0.0)), "last": None,
+                reading = d.get("reading")
+                if isinstance(reading, list) and len(reading) == 2:
+                    reading = [float(reading[0]), int(reading[1])]
+                else:
+                    reading = next((pt[:2] for pt in reversed(points) if pt[3]), None)
+                entry = {"reading": reading, "use": float(d.get("use", 0.0)), "last": None,
                          "seen": float(d.get("seen", now)), "samples": samples,
                          "points": points, "cycles": cycles,
                          "model": str(d.get("model") or ""),
@@ -126,7 +132,7 @@ class History:
             self.dirty = False
             self._saved = now
         except OSError:
-            pass
+            logging.getLogger("halo_battery").exception("Cannot save battery history")
 
     # ---------------- readings
     def record(self, key: str, level: Optional[int], charging: bool, online: bool,
@@ -150,6 +156,9 @@ class History:
                 d[name] = value
                 self.dirty = True
         d["seen"] = now
+        # Asleep receivers can repeat their last level. Preserve the last actual reading.
+        if online:
+            d["reading"] = [now, level]
         if charging:
             if d["samples"] or d["use"]:
                 self._reset(d)
@@ -179,7 +188,8 @@ class History:
     def _append_point(self, d: dict, now: float, level: int, charging: bool,
                       online: bool, idle: Optional[float]) -> None:
         points = d.setdefault("points", [])
-        if not points or now - points[-1][0] >= POINT_EVERY:
+        if (not points or now - points[-1][0] >= POINT_EVERY
+                or bool(points[-1][2]) != charging or bool(points[-1][3]) != online):
             points.append([float(now), int(level), int(bool(charging)),
                            int(bool(online)), None if idle is None else round(float(idle), 1)])
             del points[:-MAX_POINTS]

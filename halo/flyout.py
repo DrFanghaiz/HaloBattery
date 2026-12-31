@@ -408,34 +408,23 @@ def ellipsize(text: str, max_width: int, measure) -> str:
     return best
 
 
-def _composite_rgba_over_key(small, light: bool):
-    """Blend an RGBA PIL image over the acrylic tint RGB, keeping fully transparent
-    pixels on the exact colour key and nudging interior pixels away from the key."""
-    from PIL import Image
-    w, h = small.size
-    p = PALETTE[light]
-    _ta, tr, tg, tb = parse_argb(p["tint"])
-    base = (tr, tg, tb)
-    c = colours(light)
-    _, kr, kg, kb = parse_argb(c["key"])
-    key_rgb = (kr, kg, kb)
-
-    out = Image.new("RGB", (w, h), key_rgb)
-    src = small.load()
-    dst = out.load()
-    for y in range(h):
-        for x in range(w):
-            pr, pg, pb, pa = src[x, y]
-            if pa == 0:
-                continue
-            k = pa / 255.0
-            mr = round(pr * k + base[0] * (1.0 - k))
-            mg = round(pg * k + base[1] * (1.0 - k))
-            mb = round(pb * k + base[2] * (1.0 - k))
-            if (mr, mg, mb) == key_rgb:
-                mb = mb - 1 if mb > 0 else mb + 1
-            dst[x, y] = (mr, mg, mb)
+def composite_over_key(small, base, key_rgb):
+    """Pillow integer blending, preserving the exact Tk transparency key only outside."""
+    from PIL import Image, ImageChops
+    alpha = small.getchannel("A")
+    out = Image.new("RGB", small.size, base)
+    out.paste(small, mask=alpha)
+    r, g, b = ImageChops.difference(out, Image.new("RGB", small.size, key_rgb)).split()
+    matches = ImageChops.lighter(ImageChops.lighter(r, g), b).point([255] + [0] * 255)
+    kr, kg, kb = key_rgb
+    out.paste((kr, kg, kb - 1 if kb else 1), mask=matches)
+    out.paste(key_rgb, mask=alpha.point([255] + [0] * 255))
     return out
+
+
+def _composite_rgba_over_key(small, light: bool):
+    base = parse_argb(PALETTE[light]["tint"])[1:]
+    return composite_over_key(small, base, parse_argb(colours(light)["key"])[1:])
 
 
 def render_bar_image(width: int, height: int, level: Optional[int], kind: str, light: bool, *,

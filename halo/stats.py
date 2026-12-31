@@ -10,6 +10,7 @@ are decoupled from tkinter and fully unit-tested without a display.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 import datetime
 import logging
 import os
@@ -18,19 +19,20 @@ import sys
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import flyout, i18n
+from . import flyout, forecast, i18n, timeline
 
 log = logging.getLogger("halo_battery")
 
 # ------------------------------------------------------------------ layout constants (at 96 DPI)
-WIDTH = 520
+WIDTH = 632
 PAD = 22
 HEADER_H = 34
 TAB_H = 28
 TAB_GAP = 6
 CARD_GAP = 10
-CARD_H = 74
-CHART_H = 136
+CARD_H = 84
+CHART_H = 156
+TOOLBAR_H = 34
 TABLE_ROW_H = 24
 MAX_CYCLE_ROWS = 6
 FOOTER_H = 34
@@ -117,13 +119,18 @@ def format_sparkline_caption(points: Sequence[Tuple[float, int, int]]) -> str:
 
 
 def _cycle_row(samples: Sequence, use_s: float, end_ts: Optional[float], *, is_current: bool) -> Optional[dict]:
-    if not samples and use_s <= 0:
+    if (not samples and use_s <= 0) or (not is_current and use_s <= 0):
         return None
+    # Older installations could record a drop before time first advanced.
+    # Preserve the original history but start charting at the last zero-time reading.
+    while len(samples) > 1 and samples[1][0] == 0:
+        samples = samples[1:]
     start_lvl = int(samples[0][1]) if samples else None
     end_lvl = int(samples[-1][1]) if samples else None
     use_h = max(0.0, float(use_s) / 3600.0)
     rate_h: Optional[float] = None
-    if start_lvl is not None and end_lvl is not None and use_h >= 0.25 and start_lvl > end_lvl:
+    continuous = all(a[0] < b[0] for a, b in zip(samples, samples[1:]))
+    if continuous and samples and use_h >= 0.25 and start_lvl > end_lvl:
         rate_h = (start_lvl - end_lvl) / use_h
     return {
         "end": float(end_ts) if end_ts is not None else None,
@@ -132,6 +139,7 @@ def _cycle_row(samples: Sequence, use_s: float, end_ts: Optional[float], *, is_c
         "use_hours": use_h,
         "rate_per_hour": rate_h,
         "is_current": is_current,
+        "samples": tuple(map(tuple, samples)) if continuous else (),
     }
 
 
@@ -139,6 +147,7 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
                       display_name_fn: Optional[Callable] = None,
                       color_kind_fn: Optional[Callable] = None,
                       time_left_fn: Optional[Callable] = None,
+                      low_for_key: Optional[Callable] = None, estimates: bool = True,
                       language: str = "en") -> List[dict]:
     """Build normalized per-device statistics entries combining live status and history."""
     live_map = {st.key: st for st in live_statuses if st is not None}
@@ -149,6 +158,9 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
     for key in all_keys:
         st = live_map.get(key)
         hd = hist_devs.get(key) if isinstance(hist_devs.get(key), dict) else {}
+        reading = hd.get("reading")
+        if not reading:
+            reading = next((pt[:2] for pt in reversed(hd.get("points", [])) if pt[3]), None)
         if st is not None:
             name = display_name_fn(st) if display_name_fn else st.name
             level = st.level
@@ -157,7 +169,7 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
             transport = getattr(st, "transport", "") or hd.get("transport", "")
             c_kind = color_kind_fn(st) if color_kind_fn else (
                 "inactive" if not online else ("charging" if charging else "normal"))
-            left_txt = time_left_fn(st) if time_left_fn else ""
+            left_txt = time_left_fn(st) if time_left_fn and online and not charging else ""
         else:
             name = str(hd.get("model") or key)
             pts_raw = hd.get("points") or []
@@ -168,14 +180,10 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
             transport = str(hd.get("transport") or "")
             c_kind = "inactive"
             left_txt = ""
-            if level is not None and hasattr(history_obj, "seconds_left_range"):
-                b = history_obj.seconds_left_range(key, level)
-                if b is not None:
-                    left_txt = i18n.format_left_range(b[0], b[1], language=language)
-                else:
-                    s = history_obj.seconds_left(key, level)
-                    if s is not None:
-                        left_txt = i18n.format_left(s, language=language)
+        if not online:
+            charging = False
+            if reading:
+                level = reading[1]
 
         rate_s = history_obj.rate(key) if hasattr(history_obj, "rate") else None
         rate_h = (rate_s * 3600.0) if (rate_s is not None and rate_s > 0) else None
@@ -183,36 +191,33 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
         samples = hd.get("samples") or []
         archived = hd.get("cycles") if isinstance(hd.get("cycles"), list) else []
 
-        # Build chart points (up to 360 recent points across the latest archived cycle + current)
-        chart_pts: List[Tuple[float, int, int, int]] = []
-        if archived and isinstance(archived[-1], dict):
-            for p in archived[-1].get("points") or ():
-                if isinstance(p, (list, tuple)) and len(p) >= 4:
-                    chart_pts.append((float(p[0]), max(0, min(100, int(p[1]))),
-                                      int(bool(p[2])), int(bool(p[3]))))
-        for p in hd.get("points") or ():
-            if isinstance(p, (list, tuple)) and len(p) >= 4:
-                chart_pts.append((float(p[0]), max(0, min(100, int(p[1]))),
-                                  int(bool(p[2])), int(bool(p[3]))))
-        chart_pts.sort(key=lambda x: x[0])
-        if len(chart_pts) > 360:
-            step = (len(chart_pts) - 1) / 359.0
-            chart_pts = [chart_pts[round(i * step)] for i in range(359)] + [chart_pts[-1]]
+        raw = timeline.points(hd)
+        chart_pts = timeline.downsample(raw)
 
         # Cycle rows: current active cycle first, then archived cycles newest-first
         cycle_rows: List[dict] = []
         cur_row = _cycle_row(samples, use_s, hd.get("seen"), is_current=True)
         if cur_row is not None:
-            cycle_rows.append(cur_row)
-        for cyc in reversed(archived):
+            cycle_rows.append(dict(cur_row, index=len(archived)))
+        for index in reversed(range(len(archived))):
+            cyc = archived[index]
             if not isinstance(cyc, dict):
                 continue
             r = _cycle_row(cyc.get("samples") or (), float(cyc.get("use", 0.0) or 0.0),
                            cyc.get("end"), is_current=False)
             if r is not None:
-                cycle_rows.append(r)
+                cycle_rows.append(dict(r, index=index))
 
+        low = low_for_key(key) if low_for_key else 20
+        can_predict = (estimates and online and not charging and st.charging_known
+                       and not st.approx and not st.polling_paused)
+        result = forecast.analyze(hd, level if can_predict else None, low)
+        if result.seconds is not None:
+            left_txt = i18n.translate("forecast.to_low", language=language, low=low,
+                                      hours=f"{max(0.1, result.seconds / 3600):.1f}")
         entries.append({
+            "forecast": result,
+            "low": low,
             "key": key,
             "name": name,
             "transport": format_transport(transport, language=language),
@@ -224,9 +229,11 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
             "time_left_text": left_txt,
             "use_hours": use_s / 3600.0,
             "sample_count": len(samples),
-            "point_count": len(hd.get("points") or ()),
-            "cycle_count": len(archived),
-            "seen": hd.get("seen"),
+            "point_count": len(raw),
+            "raw": raw,
+            "charges": timeline.charges(raw),
+            "cycle_count": sum(not row["is_current"] for row in cycle_rows),
+            "seen": reading[0] if reading else None,
             "chart_points": chart_pts,
             "cycles": cycle_rows,
         })
@@ -239,7 +246,10 @@ def format_device_summary(entry: dict, language: str = "en") -> str:
     lvl = f"{entry['level']}%" if entry.get("level") is not None else "--"
     rate = f"{entry['rate_per_hour']:.2f} %/h" if entry.get("rate_per_hour") is not None else "--"
     left = entry.get("time_left_text") or "--"
-    lines.append(f"  {i18n.translate('stats.metric.level', language=language)}: {lvl}")
+    label = "stats.metric.level" if entry["online"] else "stats.last"
+    if not entry["online"] and entry.get("seen"):
+        lvl += datetime.datetime.fromtimestamp(entry["seen"]).strftime("  %Y-%m-%d %H:%M")
+    lines.append(f"  {i18n.translate(label, language=language)}: {lvl}")
     lines.append(f"  {i18n.translate('stats.metric.rate', language=language)}: {rate}")
     lines.append(f"  {i18n.translate('stats.metric.left', language=language)}: {left}")
     lines.append(f"  {i18n.translate('stats.cycles_count', language=language, n=entry.get('cycle_count', 0))}"
@@ -279,8 +289,8 @@ def fit_dialog_size(work: Tuple[int, int, int, int], scale: float,
     row_h = px(TABLE_ROW_H)
     fixed_h = (px(PAD) + px(HEADER_H) + px(10) + tabs_h
                + px(CARD_H) + px(14)
-               + px(18) + px(6) + px(14)
-               + px(18) + px(6) + row_h
+               + px(TOOLBAR_H) + px(18) + px(6) + px(14)
+               + px(24) + px(6) + row_h
                + px(16) + px(FOOTER_H) + px(PAD))
 
     chart_h = px(CHART_H)
@@ -357,22 +367,32 @@ def render_history_chart(width: int, height: int,
     art = Image.alpha_composite(art, grid_layer)
     d = ImageDraw.Draw(art)
 
-    clean = [(float(pt[0]), max(0, min(100, int(pt[1]))), int(bool(pt[2])), int(bool(pt[3])))
-             for pt in points if len(pt) >= 4]
+    clean = [(float(pt[0]), max(0, min(100, int(pt[1]))), int(bool(pt[2])), int(bool(pt[3])),
+              getattr(pt, "gap", None)) for pt in points if len(pt) >= 4]
     if len(clean) >= 2:
         t0, t1 = clean[0][0], clean[-1][0]
         span = max(1.0, t1 - t0)
         coords = []
-        for ts, lvl, chg, onl in clean:
+        for ts, lvl, chg, onl, gap in clean:
             x = pad_l + (ts - t0) / span * plot_w
             y = pad_t + (1.0 - lvl / 100.0) * plot_h
-            coords.append((x, y, chg, onl, ts))
+            if gap is None:
+                gap = bool(coords and ts - coords[-1][4] > 3600)
+            coords.append((x, y, chg, onl, ts, gap))
 
         # Area gradient wash
         wash = Image.new("RGBA", (w4, h4), (0, 0, 0, 0))
         wd = ImageDraw.Draw(wash)
-        poly = [(coords[0][0], pad_t + plot_h)] + [(x, y) for x, y, *_ in coords] + [(coords[-1][0], pad_t + plot_h)]
-        wd.polygon(poly, fill=(line_r, line_g, line_b, 34 if not light else 26))
+        start = 0
+        for end in range(1, len(coords) + 1):
+            if end < len(coords) and not coords[end][-1]:
+                continue
+            if end - start >= 2:
+                poly = [(coords[start][0], pad_t + plot_h)]
+                poly.extend((x, y) for x, y, *_ in coords[start:end])
+                poly.append((coords[end-1][0], pad_t + plot_h))
+                wd.polygon(poly, fill=(line_r, line_g, line_b, 34 if not light else 26))
+            start = end
         art = Image.alpha_composite(art, wash)
 
         lw = max(2, round(2.0 * ds * scale))
@@ -382,9 +402,9 @@ def render_history_chart(width: int, height: int,
         dd = ImageDraw.Draw(dash_layer)
         has_dashes = False
         for a, b in zip(coords, coords[1:]):
-            x0, y0, _c0, _o0, ts0 = a
-            x1, y1, c1, _o1, ts1 = b
-            if ts1 - ts0 > 3600.0:
+            x0, y0, _c0, _o0, ts0, _ = a
+            x1, y1, c1, _o1, ts1, gap = b
+            if gap:
                 has_dashes = True
                 # Long gap (sleep / app closed): soft dashed connector
                 dist = max(1.0, ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5)
@@ -399,14 +419,14 @@ def render_history_chart(width: int, height: int,
             art = Image.alpha_composite(art, dash_layer)
         d = ImageDraw.Draw(art)
         for a, b in zip(coords, coords[1:]):
-            x0, y0, _c0, _o0, ts0 = a
-            x1, y1, c1, _o1, ts1 = b
-            if ts1 - ts0 <= 3600.0:
+            x0, y0, _c0, _o0, ts0, _ = a
+            x1, y1, c1, _o1, ts1, gap = b
+            if not gap:
                 seg_col = (chg_r, chg_g, chg_b, 255) if c1 else (line_r, line_g, line_b, 255)
                 d.line((x0, y0, x1, y1), fill=seg_col, width=lw)
 
         # Focused rightmost endpoint dot
-        lx, ly, lc, _lo, _lt = coords[-1]
+        lx, ly, lc, _lo, _lt, _ = coords[-1]
         dot_col = (chg_r, chg_g, chg_b, 255) if lc else (line_r, line_g, line_b, 255)
         halo_r = max(4, round(5.2 * ds * scale))
         dot_r = max(2, round(3.0 * ds * scale))
@@ -426,22 +446,7 @@ def render_history_chart(width: int, height: int,
     c = whatsnew.colours(light)
     _, kr, kg, kb = flyout.parse_argb(c["key"])
     key_rgb = (kr, kg, kb)
-    out = Image.new("RGB", (w, h), key_rgb)
-    src = small.load()
-    dst = out.load()
-    for y in range(h):
-        for x in range(w):
-            pr, pg, pb, pa = src[x, y]
-            if pa == 0:
-                continue
-            k = pa / 255.0
-            mr = round(pr * k + base[0] * (1.0 - k))
-            mg = round(pg * k + base[1] * (1.0 - k))
-            mb = round(pb * k + base[2] * (1.0 - k))
-            if (mr, mg, mb) == key_rgb:
-                mb = mb - 1 if mb > 0 else mb + 1
-            dst[x, y] = (mr, mg, mb)
-    return out
+    return flyout.composite_over_key(small, base, key_rgb)
 
 
 # ------------------------------------------------------------------ acrylic window
@@ -469,7 +474,7 @@ class _StatsDialog:
             # Ensure WCAG AA >= 4.5:1 on both acrylic panel and KPI card surfaces
             self.c["muted"] = flyout.over("#B81A1A1A", self.c["base_rgb"])
         self.win = self.catcher = self.canvas = None
-        self.images: list = []
+        self._photo = self._chart_key = None
         self.tab_boxes: List[Tuple[int, int, int, int]] = []
         self.btn_boxes: Dict[str, Tuple[int, int, int, int]] = {}
         self.hover: Optional[str] = None
@@ -481,6 +486,14 @@ class _StatsDialog:
         self.chart_h = 0
         self.vis_rows = 1
         self.table_scroll = 0
+        self.mode = "level"
+        self.days = 7
+        self.cycle = None
+        self.comparison = []
+        self.table = "cycles"
+        self.graph_box = None
+        self.view = []
+        self.saved_until = 0.0
         self.scale = 1.0
         self._setup()
 
@@ -501,7 +514,8 @@ class _StatsDialog:
             work = (0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
             scale = 1.0
         self.work = work
-        self.scale = scale
+        # Keep the controls reachable on very short, high-DPI work areas.
+        self.scale = min(scale, (work[3] - work[1]) / 535, (work[2] - work[0]) / 425)
 
         families = self.host._families
         fam = next((f for f in flyout.ui_fonts(flyout.TEXT_FONTS, self.language) if f in families), "TkDefaultFont")
@@ -543,7 +557,7 @@ class _StatsDialog:
             if wdg is None:
                 continue
             wdg.bind("<Motion>", self._on_motion)
-            wdg.bind("<Leave>", lambda e: self._set_hover(None))
+            wdg.bind("<Leave>", self._leave)
             wdg.bind("<ButtonPress-1>", self._on_press)
             wdg.bind("<B1-Motion>", self._on_drag)
             wdg.bind("<ButtonRelease-1>", self._on_release)
@@ -551,6 +565,8 @@ class _StatsDialog:
         for t in (self.win, self.catcher):
             if t is not None:
                 t.bind("<Escape>", lambda e: self.close())
+                t.bind("<Down>", lambda e: self._scroll(1))
+                t.bind("<Up>", lambda e: self._scroll(-1))
 
         self.draw()
         for t in (self.catcher, self.win):
@@ -611,7 +627,7 @@ class _StatsDialog:
             self.h = min(self.work[3] - self.work[1], self.px(PAD * 2 + HEADER_H + 80 + FOOTER_H))
             return
         e = self.entries[self.selected]
-        cycles = e.get("cycles") or ()
+        cycles = e[self.table]
         # First pass determines responsive width, then counts exact tab rows for that width
         w0, _, _, _ = fit_dialog_size(self.work, self.scale, 1 if len(self.entries) > 1 else 0, len(cycles))
         _, tab_rows = self._tab_layout(w0)
@@ -673,7 +689,7 @@ class _StatsDialog:
         if cv is None:
             return
         cv.delete("all")
-        self.images.clear()
+        self.graph_box = None
         self.tab_boxes.clear()
         self.btn_boxes.clear()
         c = self.c
@@ -728,14 +744,21 @@ class _StatsDialog:
         lvl_col = flyout.bar_colour(e["color_kind"], self.light) if e["color_kind"] != "normal" else c["text"]
         lvl_sub = e["transport"] or (self._tr("state.charging", state="") if e["charging"] else (
             datetime.datetime.fromtimestamp(e["seen"]).strftime("%m-%d %H:%M") if e.get("seen") else ""))
+        if not e["online"]:
+            lvl_sub = datetime.datetime.fromtimestamp(e["seen"]).strftime("%m-%d %H:%M") if e["seen"] else "--"
         rate_str = f"{e['rate_per_hour']:.2f}" if e["rate_per_hour"] is not None else "--"
         rate_unit = "%/h" if e["rate_per_hour"] is not None else ""
         rate_sub = self._tr("stats.current_use", hours=f"{e['use_hours']:.1f}")
         left_raw = e["time_left_text"] or "--"
+        f = e["forecast"]
         left_sub = self._tr("stats.cycles_count", n=e["cycle_count"])
+        if f.seconds is not None:
+            left_sub = self._tr("forecast.active")
+        elif e["time_left_text"]:
+            left_sub = self._tr("forecast.baseline")
 
         cards = (
-            (self._tr("stats.metric.level"), lvl_str, lvl_unit, lvl_col, lvl_sub),
+            (self._tr("stats.metric.level" if e["online"] else "stats.last"), lvl_str, lvl_unit, lvl_col, lvl_sub),
             (self._tr("stats.metric.rate"), rate_str, rate_unit, c["text"], rate_sub),
             (self._tr("stats.metric.left"), left_raw, "", c["text"], left_sub),
         )
@@ -752,7 +775,7 @@ class _StatsDialog:
                            font=self.f_small, fill=c["muted"], anchor="nw")
             unit_w = (self.px(2) + self.f_unit.measure(unit)) if unit else 0
             if self.f_metric.measure(val) + unit_w <= inner_cw:
-                v_top = y + self.px(25)
+                v_top = y + self.px(27)
                 cv.create_text(cx0 + self.px(10), v_top, text=val, font=self.f_metric, fill=vcol, anchor="nw")
                 if unit:
                     uw = self.f_metric.measure(val)
@@ -770,7 +793,7 @@ class _StatsDialog:
                 wrapped = flyout.wrap(val, inner_cw, self.f_small.measure)
                 if len(wrapped) > 2:
                     wrapped = [wrapped[0], flyout.ellipsize(" ".join(wrapped[1:]), inner_cw, self.f_small.measure)]
-                v_top = y + self.px(24) if len(wrapped) == 2 else y + self.px(30)
+                v_top = y + self.px(26) if len(wrapped) == 2 else y + self.px(30)
                 for li, line_txt in enumerate(wrapped):
                     cv.create_text(cx0 + self.px(10), v_top + li * s_line,
                                    text=flyout.ellipsize(line_txt, inner_cw, self.f_small.measure),
@@ -781,113 +804,244 @@ class _StatsDialog:
                                font=self.f_small, fill=c["muted"], anchor="sw")
         y += ch + self.px(14)
 
-        # High-resolution battery trend chart with native crisp Y-axis scale labels (P-0003)
-        chart_title = self._tr("stats.chart.title")
-        cv.create_text(pad, y, text=chart_title, font=self.f_bold, fill=c["text"], anchor="nw")
-        pts = e.get("chart_points") or []
-        if len(pts) >= 2:
-            t0 = datetime.datetime.fromtimestamp(pts[0][0]).strftime("%m-%d %H:%M")
-            t1 = datetime.datetime.fromtimestamp(pts[-1][0]).strftime("%m-%d %H:%M")
-            meta = f"{t0} – {t1} · {self._tr('stats.chart.points', n=len(pts))}"
-        else:
-            meta = self._tr("stats.chart.points", n=len(pts))
-        meta_max = max(self.px(60), inner_w - self.f_bold.measure(chart_title) - self.px(12))
-        cv.create_text(self.w - pad, y + self.px(1), text=flyout.ellipsize(meta, meta_max, self.f_small.measure),
-                       font=self.f_small, fill=c["muted"], anchor="ne")
-        y += self.px(18) + self.px(6)
-        chart_w = inner_w
-        chart_h = self.chart_h or self.px(CHART_H)
-        y_lbl_w = self.f_small.measure("100%") + self.px(6)
-        pad_l_px = y_lbl_w + self.px(8)
-        try:
-            from PIL import ImageTk
-            pil_chart = render_history_chart(
-                chart_w, chart_h, pts, e["color_kind"], self.light,
-                dpi_scale=self.scale, pad_left_px=pad_l_px,
-            )
-            photo = ImageTk.PhotoImage(pil_chart, master=self.win)
-            self.images.append(photo)
-            cv.create_image(pad, y, image=photo, anchor="nw")
-        except Exception:
-            flyout.rounded_rect(cv, pad, y, pad + chart_w, y + chart_h, self.px(8), card_bg)
-        # Native-font 100% / 50% / 0% reference labels aligned directly to the chart gridlines
-        pad_tb = self.px(12)
-        plot_h = max(self.px(16), chart_h - pad_tb * 2)
-        for lbl_txt, frac in (("100%", 0.0), ("50%", 0.5), ("0%", 1.0)):
-            gy = y + pad_tb + round(frac * plot_h)
-            cv.create_text(pad + y_lbl_w + self.px(2), gy, text=lbl_txt,
-                           font=self.f_small, fill=c["muted"], anchor="e")
-        y += chart_h + self.px(14)
-
-        # Proportional column-aligned charge cycle table (P-0004 + P-0007)
-        cycles = e.get("cycles") or []
-        scrollable_tbl = len(cycles) > self.vis_rows
-        cv.create_text(pad, y, text=self._tr("stats.table.title"), font=self.f_bold, fill=c["text"], anchor="nw")
-        if scrollable_tbl:
-            rng = f"{self.table_scroll + 1}–{min(len(cycles), self.table_scroll + self.vis_rows)} / {len(cycles)}"
-            cv.create_text(self.w - pad, y + self.px(1), text=rng, font=self.f_small, fill=c["muted"], anchor="ne")
-        y += self.px(18) + self.px(6)
-        row_h = self.px(TABLE_ROW_H)
-        tbl_right = self.w - pad - (self.px(8) if scrollable_tbl else 0)
-        tbl_w = max(self.px(200), tbl_right - pad)
-        col_x = (
-            pad + self.px(8),
-            pad + round(tbl_w * 0.30),
-            pad + round(tbl_w * 0.74),
-            tbl_right - self.px(8),
-        )
-        # Header row (text columns left-aligned, numeric duration & rate right-aligned)
-        cv.create_text(col_x[0], y + row_h // 2,
-                       text=flyout.ellipsize(self._tr("stats.table.end"), max(self.px(32), col_x[1] - col_x[0] - self.px(6)), self.f_small.measure),
-                       font=self.f_small, fill=c["muted"], anchor="w")
-        cv.create_text(col_x[1], y + row_h // 2,
-                       text=flyout.ellipsize(self._tr("stats.table.delta"), max(self.px(32), col_x[2] - col_x[1] - self.px(44)), self.f_small.measure),
-                       font=self.f_small, fill=c["muted"], anchor="w")
-        cv.create_text(col_x[2], y + row_h // 2, text=self._tr("stats.table.use"),
-                       font=self.f_small, fill=c["muted"], anchor="e")
-        cv.create_text(col_x[3], y + row_h // 2, text=self._tr("stats.table.rate"),
-                       font=self.f_small, fill=c["muted"], anchor="e")
-        y += row_h
-        cv.create_rectangle(pad, y - self.px(1), tbl_right, y, outline="", fill=c["line"])
-
-        if not cycles:
-            cv.create_text(col_x[0], y + row_h // 2, text=self._tr("stats.table.empty"),
-                           font=self.f_small, fill=c["muted"], anchor="w")
-        else:
-            tbl_top = y
-            shown_cycles = cycles[self.table_scroll:self.table_scroll + self.vis_rows]
-            for idx, cyc in enumerate(shown_cycles):
-                if idx % 2 == 0:
-                    flyout.rounded_rect(cv, pad, y + self.px(1), tbl_right, y + row_h - self.px(1),
-                                        self.px(4), card_bg)
-                if cyc["is_current"]:
-                    when = self._tr("stats.table.current")
-                elif cyc["end"]:
-                    when = datetime.datetime.fromtimestamp(cyc["end"]).strftime("%m-%d %H:%M")
-                else:
-                    when = "--"
-                delta = (f"{cyc['start_level']}% → {cyc['end_level']}%"
-                         if cyc["start_level"] is not None and cyc["end_level"] is not None else "--")
-                use_txt = f"{cyc['use_hours']:.1f} h"
-                rate_txt = f"{cyc['rate_per_hour']:.2f} %/h" if cyc["rate_per_hour"] is not None else "--"
-                fg = c["text"] if cyc["is_current"] else c["muted"]
-                cv.create_text(col_x[0], y + row_h // 2,
-                               text=flyout.ellipsize(when, max(self.px(32), col_x[1] - col_x[0] - self.px(6)), self.f_small.measure),
-                               font=self.f_small, fill=fg, anchor="w")
-                cv.create_text(col_x[1], y + row_h // 2, text=delta, font=self.f_small, fill=c["text"], anchor="w")
-                cv.create_text(col_x[2], y + row_h // 2, text=use_txt, font=self.f_small, fill=fg, anchor="e")
-                cv.create_text(col_x[3], y + row_h // 2, text=rate_txt, font=self.f_small, fill=fg, anchor="e")
-                y += row_h
-            if scrollable_tbl:
-                track_h = max(self.px(16), row_h * self.vis_rows - self.px(4))
-                thumb_h = max(self.px(16), round(track_h * self.vis_rows / max(1, len(cycles))))
-                max_sc = max(1, len(cycles) - self.vis_rows)
-                ty0 = tbl_top + self.px(2) + round((track_h - thumb_h) * self.table_scroll / max_sc)
-                bx1 = self.w - pad
-                bx0 = bx1 - max(2, self.px(3))
-                flyout.rounded_rect(cv, bx0, ty0, bx1, ty0 + thumb_h, max(1, self.px(2)), c["muted"])
-
+        y = self._draw_graph(e, y)
+        self._draw_records(e, y)
         self._draw_footer(self.h - pad - self.px(FOOTER_H))
+
+    def _choices(self, actions, selected, x, y, width):
+        """Text tabs with the active option underlined."""
+        cv, c, px = self.canvas, self.c, self.px
+        sizes = [self.f_bold.measure(text) + px(18) for _, text in actions]
+        factor = min(1.0, width / sum(sizes))
+        for (key, label), natural in zip(actions, sizes):
+            w = int(natural * factor)
+            self.btn_boxes[key] = (x, y, x + w, y + px(24))
+            if key == self.hover:
+                flyout.rounded_rect(cv, *self.btn_boxes[key], px(4), self._card_hover_bg())
+            if key == selected:
+                cv.create_line(x + px(6), y + px(24), x + w - px(6), y + px(24),
+                               width=px(2), fill=c["accent"])
+            cv.create_text(x + w // 2, y + px(12), text=flyout.ellipsize(label, w - px(4), self.f_bold.measure),
+                           fill=c["text"] if key == selected else c["muted"],
+                           font=self.f_bold if key == selected else self.f_body)
+            x += w
+
+    def _draw_graph(self, e, y):
+        cv, c, px = self.canvas, self.c, self.px
+        pad = px(PAD)
+        w = self.w - 2 * pad
+        modes = ("level", "compare", "heat", "runtime", "forecast")
+        timed = self.mode in ("level", "heat")
+        period_w = min(px(174), round(w * .38)) if timed else 0
+        self._choices([("mode:" + m, self._tr("stats." + m)) for m in modes],
+                      "mode:" + self.mode, pad, y, w - period_w)
+        if timed:
+            self._choices([("days:1", "24h"), ("days:7", "7d"), ("days:30", "30d"),
+                           ("days:0", self._tr("stats.all"))],
+                          "days:" + str(self.days or 0) if self.cycle is None else "",
+                          pad + w - period_w, y, period_w)
+        y += px(TOOLBAR_H)
+        top = y + px(18) + px(6)
+        h = self.chart_h
+        bottom = top + h
+        left = pad + self.f_small.measure("100%") + px(14)
+        right = self.w - pad - px(12)
+        meta = ""
+        if timed:
+            self.view = timeline.select(e["raw"], self.days if self.cycle is None else None, self.cycle)
+        if self.mode == "level" and self.view:
+            t0, t1 = (datetime.datetime.fromtimestamp(pt.ts).strftime("%m-%d %H:%M")
+                      for pt in (self.view[0], self.view[-1]))
+            meta = f"{t0} – {t1}   ·   " + self._tr("stats.chart.points", n=len(self.view))
+            if self.cycle is not None:
+                meta = self._tr("stats.show_cycle") + "    " + meta
+            pts = timeline.downsample(self.view)
+            key = (e["key"], w, h, left, self.light, e["color_kind"], pts)
+            if key != self._chart_key:
+                from PIL import ImageTk
+                image = render_history_chart(w, h, pts, e["color_kind"], self.light,
+                                             dpi_scale=self.scale, pad_left_px=left - pad)
+                self._photo = ImageTk.PhotoImage(image, master=self.win)
+                self._chart_key = key
+            cv.create_image(pad, top, image=self._photo, anchor="nw")
+            self.graph_box = (left, top, right, bottom)
+            if len(pts) == 1:
+                cy = top + px(12) + (1 - pts[0].level / 100) * (h - 2 * px(12))
+                cv.create_oval(left-px(3), cy-px(3), left+px(3), cy+px(3), fill=c["accent"], outline="")
+        elif self.mode == "compare":
+            meta = self._draw_comparison(e, left, top, right, bottom)
+        elif self.mode == "heat" and self.view:
+            rates = timeline.hourly_drain(self.view)
+            peak = max((v for v in rates if v is not None), default=None)
+            if peak is not None:
+                meta = self._tr("stats.avg_hour")
+                for i, rate in enumerate(rates):
+                    col, row = i % 12, i // 12
+                    x0, x1 = pad + col * w // 12, pad + (col + 1) * w // 12 - px(2)
+                    y0, y1 = top + row * h // 2, top + (row + 1) * h // 2 - px(3)
+                    fg = flyout.bar_colour("normal", self.light) if rate is not None else c["muted"]
+                    strength = (rate / peak) if rate and peak else 0
+                    bg = flyout.over(f"#{round(14 + strength * 64):02x}" + fg[1:], c["base_rgb"])
+                    flyout.rounded_rect(cv, x0, y0, x1, y1, px(4), bg)
+                    cv.create_text((x0+x1)//2, y0 + (y1-y0)*.3, text=f"{i:02d}h", font=self.f_small, fill=c["muted"])
+                    cv.create_text((x0+x1)//2, y0 + (y1-y0)*.70,
+                                   text=f"{rate:.1f}" if rate is not None else "–", font=self.f_small, fill=c["text"])
+        elif self.mode == "forecast":
+            meta = self._draw_forecast(e, pad, top, w, h)
+        elif self.mode == "runtime":
+            meta = self._tr("stats.band")
+            series = timeline.runtime_series(e["cycles"])
+            if series:
+                count = min(len(series), max(1, w // px(65)))
+                recent = series[-count:]
+                peak = max(hours for _, hours in recent)
+                for i, (end, hours) in enumerate(recent):
+                    x = pad + (i + .5) * w / count
+                    bar_width = min(px(38), w / count * .54)
+                    base = bottom - px(20)
+                    start = base - (h - px(42)) * hours / peak
+                    cv.create_rectangle(x-bar_width/2, start, x+bar_width/2, base, fill=c["accent"], outline="")
+                    cv.create_text(x, start - px(10), text=f"{hours:.1f} h", font=self.f_bold, fill=c["text"])
+                    cv.create_text(x, bottom - px(8), text=datetime.datetime.fromtimestamp(end).strftime("%m-%d"),
+                                   font=self.f_small, fill=c["muted"])
+            else:
+                cv.create_text(self.w//2, top+h//2, text=self._tr("stats.none"), font=self.f_body, fill=c["muted"])
+        if not meta:
+            msg = "stats.need_two" if self.mode == "compare" else "stats.none"
+            cv.create_text(self.w//2, top+h//2, text=self._tr(msg), font=self.f_body, fill=c["muted"])
+        elif self.mode in ("level", "compare"):
+            for label, f in (("100%", 0), ("50%", .5), ("0%", 1)):
+                cv.create_text(left-px(6), top+px(12)+f*(h-2*px(12)), text=label,
+                               font=self.f_small, fill=c["muted"], anchor="e")
+        self.chart_label = flyout.ellipsize(meta, w, self.f_small.measure)
+        self.meta_id = cv.create_text(pad, y, text=self.chart_label, font=self.f_small, fill=c["muted"], anchor="nw")
+        return bottom + px(14)
+
+    def _draw_forecast(self, e, x, y, width, height):
+        """Show the evidence for the forecast even before there are enough cycles."""
+        cv, c, px = self.canvas, self.c, self.px
+        f, low = e["forecast"], e["low"]
+        if not 0 < low < 90:
+            return self._tr("forecast.unavailable")
+        if f.cycles < forecast.MIN_CYCLES:
+            state = self._tr("forecast.progress", n=f.cycles, goal=forecast.MIN_CYCLES)
+        else:
+            state = self._tr("forecast.enough" if f.validated else "forecast.wait")
+        meta = state + "      " + (f"≥95% → {low}%" if f.cycles < forecast.MIN_CYCLES
+                                  else self._tr("forecast.coverage", n=f.cycles, low=low))
+        dash = "–"
+        def hours(value):
+            return f"{value:.1f} h" if value is not None else dash
+
+        daily = hours(f.daily_hours)
+        idle = f"{f.idle_fraction:.0%}" if f.idle_fraction is not None else dash
+        eta = datetime.datetime.fromtimestamp(f.eta).strftime("%Y-%m-%d") if f.eta else dash
+        rows = [(self._tr("forecast.daily"), daily, self._tr("forecast.idle"), idle),
+                (self._tr("forecast.eta"), eta, self._tr("forecast.replay"), str(f.tested))]
+        if f.last_80:
+            rows.append((self._tr("forecast.last", low=low), self._tr("forecast.linear") + " " + hours(f.last_80[0]),
+                         self._tr("forecast.measured"), hours(f.last_80[1])))
+        rows.append((self._tr("forecast.mae"), hours(f.mae_hours),
+                     self._tr("forecast.curve"), hours(f.linear_mae_hours)))
+        rh = height / len(rows)
+        for i, row in enumerate(rows):
+            baseline = y + (i + .5) * rh
+            if i:
+                cv.create_line(x, y+i*rh, x+width, y+i*rh, fill=c["line"])
+            for j in (0, 2):
+                start = x + j*width//4 + px(5)
+                end = x + (j+2)*width//4 - px(10)
+                val = row[j+1]
+                value_w = self.f_bold.measure(val)
+                text = flyout.ellipsize(row[j], max(px(20), end-start-value_w-px(5)), self.f_small.measure)
+                cv.create_text(start, baseline, text=text, anchor="w", fill=c["muted"], font=self.f_small)
+                cv.create_text(end, baseline, text=val, anchor="e", fill=c["text"], font=self.f_bold)
+        return meta
+
+    def _draw_comparison(self, e, left, top, right, bottom):
+        # Align on cumulative online time. Never stretch a partial discharge to a full one.
+        px, cv, c = self.px, self.canvas, self.c
+        eligible = {r["index"]: r for r in e["cycles"] if len(r["samples"]) >= 2 and r["use_hours"] > 0}
+        self.comparison = [k for k in self.comparison if k in eligible]
+        self.comparison += [k for k in eligible if k not in self.comparison][:2-len(self.comparison)]
+        if len(self.comparison) < 2:
+            return ""
+        rows = [eligible[k] for k in self.comparison]
+        span = max(r["use_hours"] for r in rows)
+        y0, y1 = top + px(12), bottom - px(12)
+        for gy in (y0, (y0+y1)/2, y1):
+            cv.create_line(left, gy, right, gy, fill=c["line"])
+        labels = []
+        for i, row in enumerate(rows):
+            points = list(row["samples"])
+            if points[-1][0] < row["use_hours"]*3600:
+                points.append((row["use_hours"]*3600, points[-1][1]))
+            xy = [(left + (right-left)*t/(span*3600), y1 - (y1-y0)*level/100) for t, level in points]
+            colour = flyout.bar_colour("normal", self.light) if not i else c["muted"]
+            cv.create_line(*xy, width=px(2), fill=colour, dash=None if not i else (px(5), px(3)))
+            labels.append(("━━  " if not i else "┄┄  ") + self._cycle_name(row))
+        return "      ".join(labels) + f"      0 → {span:.1f} h"
+
+    def _cycle_name(self, row):
+        if row["is_current"]:
+            return self._tr("stats.table.current")
+        return datetime.datetime.fromtimestamp(row["end"]).strftime("%m-%d %H:%M") if row["end"] else "–"
+
+    def _draw_records(self, e, y):
+        cv, c, px = self.canvas, self.c, self.px
+        pad = px(PAD)
+        records = e[self.table]
+        charging = self.table == "charges"
+        self._choices([(key, self._tr("stats." + key)) for key in ("cycles", "charges")],
+                      self.table, pad, y, self.w - 2*pad - px(72))
+        if records:
+            last = min(len(records), self.table_scroll+self.vis_rows)
+            cv.create_text(self.w-pad, y+px(12), text=f"{self.table_scroll+1}–{last} / {len(records)}",
+                           font=self.f_small, fill=c["muted"], anchor="e")
+        y += px(24)+px(6)
+        rh = px(TABLE_ROW_H)
+        w = self.w - 2 * pad
+        widths = (.42, .32, .26) if charging else (.29, .28, .20, .23)
+        columns = ("interval", "changes", "duration") if charging else ("table.end", "table.delta", "table.use", "table.rate")
+
+        def line(values, fg, header=False):
+            x = pad
+            for i, (portion, text) in enumerate(zip(widths, values)):
+                right = i >= 2
+                cell = int(w * portion)
+                label = flyout.ellipsize(text, cell-px(12), self.f_small.measure)
+                cv.create_text(x+cell-px(6) if right else x+px(6), y+rh//2, text=label,
+                               font=self.f_small, fill=c["muted"] if header else fg, anchor="e" if right else "w")
+                x += cell
+
+        line([self._tr("stats." + k) for k in columns], c["muted"], True)
+        y += rh
+        cv.create_line(pad, y, self.w-pad, y, fill=c["line"])
+        if not records:
+            msg = self._tr("stats.no_charges" if charging else "stats.table.empty")
+            cv.create_text(pad, y+rh//2, text=flyout.ellipsize(msg, w, self.f_small.measure),
+                           font=self.f_small, fill=c["muted"], anchor="w")
+        for i, row in enumerate(records[self.table_scroll:self.table_scroll+self.vis_rows]):
+            selected = False
+            key = None
+            if charging:
+                a, b = datetime.datetime.fromtimestamp(row.start), datetime.datetime.fromtimestamp(row.end)
+                end_fmt = "%H:%M" if a.date() == b.date() else "%m-%d %H:%M"
+                values = [a.strftime("%m-%d %H:%M") + " – " + b.strftime(end_fmt),
+                          f"{row.start_level}% → {row.end_level}%",
+                          f"{row.seconds/60:.0f} min" if row.seconds else self._tr("stats.observed_once")]
+            else:
+                key = "row:" + str(row["index"])
+                self.btn_boxes[key] = (pad, y, self.w-pad, y+rh)
+                selected = row["index"] in self.comparison if self.mode == "compare" else row["index"] == self.cycle
+                r = row["rate_per_hour"]
+                values = [self._cycle_name(row), f'{row["start_level"]}% → {row["end_level"]}%',
+                          f'{row["use_hours"]:.1f} h', f"{r:.2f} %/h" if r is not None else "–"]
+            if selected or i % 2 == 0 or (key and self.hover == key):
+                bg = self._card_hover_bg() if selected or (key and self.hover == key) else self._card_bg()
+                flyout.rounded_rect(cv, pad, y+px(1), self.w-pad, y+rh-px(1), px(4), bg)
+            line(values, c["link"] if selected else c["text"])
+            y += rh
 
     def _draw_footer(self, y: int) -> None:
         cv, c, pad = self.canvas, self.c, self.px(PAD)
@@ -898,45 +1052,31 @@ class _StatsDialog:
         open_txt = self._tr("stats.open_file") if self.history_path else ""
         close_txt = self._tr("stats.close")
 
-        b_pad = self.px(24)
-        c_pad = self.px(28)
-        copy_w = max(self.px(74), self.f_body.measure(copy_txt) + b_pad)
-        open_w = (max(self.px(84), self.f_body.measure(open_txt) + b_pad)) if open_txt else 0
-        close_w = max(self.px(70), self.f_bold.measure(close_txt) + c_pad)
-        gap = self.px(8)
-        total_w = copy_w + (gap + open_w if open_w else 0) + gap + close_w
-        if total_w > inner_w:
-            # Compact padding proportionally on narrow screens so buttons never overlap
-            scale_k = max(0.65, (inner_w - gap * (2 if open_w else 1)) / max(1, copy_w + open_w + close_w))
-            copy_w = max(self.px(56), round(copy_w * scale_k))
-            open_w = max(self.px(56), round(open_w * scale_k)) if open_w else 0
-            close_w = max(self.px(56), round(close_w * scale_k))
-
-        copy_box = (pad, y, pad + copy_w, y + fh)
-        self.btn_boxes["copy"] = copy_box
-        flyout.rounded_rect(cv, *copy_box, self.px(5),
-                            self._card_hover_bg() if self.hover == "copy" else self._card_bg())
-        cv.create_text((copy_box[0] + copy_box[2]) // 2, y + fh // 2,
-                       text=flyout.ellipsize(copy_txt, max(self.px(28), copy_w - self.px(8)), self.f_body.measure),
-                       font=self.f_body, fill=c["text"], anchor="center")
-
+        actions = [("copy", copy_txt)]
         if open_txt:
-            ox0 = copy_box[2] + gap
-            open_box = (ox0, y, ox0 + open_w, y + fh)
-            self.btn_boxes["open_file"] = open_box
-            flyout.rounded_rect(cv, *open_box, self.px(5),
-                                self._card_hover_bg() if self.hover == "open_file" else self._card_bg())
-            cv.create_text((open_box[0] + open_box[2]) // 2, y + fh // 2,
-                           text=flyout.ellipsize(open_txt, max(self.px(28), open_w - self.px(8)), self.f_body.measure),
-                           font=self.f_body, fill=c["text"], anchor="center")
-
-        close_box = (self.w - pad - close_w, y, self.w - pad, y + fh)
-        self.btn_boxes["close"] = close_box
-        flyout.rounded_rect(cv, *close_box, self.px(5),
-                            c["accent_hover"] if self.hover == "close" else c["accent"])
-        cv.create_text((close_box[0] + close_box[2]) // 2, y + fh // 2,
-                       text=flyout.ellipsize(close_txt, max(self.px(28), close_w - self.px(8)), self.f_bold.measure),
-                       font=self.f_bold, fill=c["on_accent"], anchor="center")
+            actions.append(("open_file", open_txt))
+        if self.entries and self.entries[self.selected]["raw"]:
+            actions.append(("csv", self._tr("stats.saved" if time.perf_counter() < self.saved_until else "stats.csv")))
+        actions.append(("close", close_txt))
+        gap = self.px(8)
+        widths = [max(self.px(64), self.f_bold.measure(txt) + self.px(21)) for _, txt in actions]
+        factor = min(1.0, (inner_w - gap * (len(actions)-1)) / sum(widths))
+        x = pad
+        for (key, txt), width in zip(actions, widths):
+            width = int(width * factor)
+            primary = key == "close"
+            if primary:
+                x = self.w - pad - width
+            self.btn_boxes[key] = (x, y, x + width, y + fh)
+            bg = self._card_hover_bg() if key == self.hover else self._card_bg()
+            if primary:
+                bg = c["accent_hover"] if self.hover == key else c["accent"]
+            flyout.rounded_rect(cv, *self.btn_boxes[key], self.px(5), bg)
+            font = self.f_bold if primary else self.f_body
+            cv.create_text(x + width // 2, y + fh // 2,
+                           text=flyout.ellipsize(txt, width - self.px(8), font.measure),
+                           font=font, fill=c["on_accent"] if primary else c["text"])
+            x += width + gap
 
     def _hit(self, x: int, y: int) -> Optional[str]:
         for name, (x0, y0, x1, y1) in self.btn_boxes.items():
@@ -952,18 +1092,49 @@ class _StatsDialog:
             self.hover = target
             self.draw()
 
+    def _leave(self, event):
+        self._set_hover(None)
+        self.canvas.delete("cursor")
+        if self.entries:
+            self.canvas.itemconfigure(self.meta_id, text=self.chart_label)
+
     def _on_motion(self, event) -> None:
         lx, ly = event.x_root - self.x, event.y_root - self.y
-        self._set_hover(self._hit(lx, ly))
+        target = self._hit(lx, ly)
+        self.canvas.configure(cursor="hand2" if target else "")
+        self._set_hover(target)
+        self.canvas.delete("cursor")
+        if not self.graph_box:
+            return
+        x0, y0, x1, y1 = self.graph_box
+        if not (x0 <= lx <= x1 and y0 <= ly <= y1):
+            self.canvas.itemconfigure(self.meta_id, text=self.chart_label)
+            return
+        first = self.view[0].ts
+        span = max(1.0, self.view[-1].ts-first)
+        t = first + span * (lx-x0) / (x1-x0)
+        idx = bisect_left(self.view, t, key=lambda p: p.ts)
+        pt = min(self.view[max(0,idx-1):idx+1], key=lambda p: abs(p.ts-t))
+        x = x0 + (pt.ts-first)/span*(x1-x0)
+        y = y0 + self.px(12) + (y1-y0-2*self.px(12))*(1-pt.level/100)
+        r = self.px(4)
+        self.canvas.create_line(x, y0, x, y1, fill=self.c["muted"], tags="cursor")
+        self.canvas.create_oval(x-r, y-r, x+r, y+r, fill=self.c["accent"], outline=self.c["base"], tags="cursor")
+        label = datetime.datetime.fromtimestamp(pt.ts).strftime("%Y-%m-%d  %H:%M") + f"     {pt.level}%"
+        if not pt.online or pt.charging:
+            label += "     " + self._tr("stats.off" if not pt.online else "stats.power")
+        self.canvas.itemconfigure(self.meta_id, text=label)
 
     def _on_wheel(self, event) -> None:
+        self._scroll(-1 if event.delta > 0 else 1)
+
+    def _scroll(self, step):
         if not self.entries:
             return
-        cycles = self.entries[self.selected].get("cycles") or ()
+        cycles = self.entries[self.selected][self.table]
         max_sc = max(0, len(cycles) - self.vis_rows)
         if max_sc <= 0:
             return
-        step = -1 if event.delta > 0 else 1
         new_sc = max(0, min(max_sc, self.table_scroll + step))
         if new_sc != self.table_scroll:
             self.table_scroll = new_sc
@@ -993,6 +1164,44 @@ class _StatsDialog:
             return
         if target in ("close", "close_x"):
             self.close()
+        elif target.startswith("mode:"):
+            self.mode = target.split(":")[1]
+            self.cycle = None
+            self.draw()
+        elif target.startswith("days:"):
+            self.days = int(target.split(":")[1]) or None
+            self.cycle = None
+            self.draw()
+        elif target in ("cycles", "charges"):
+            self.table = target
+            self.table_scroll = 0
+            self._resize_and_draw()
+        elif target.startswith("row:"):
+            index = int(target.split(":")[1])
+            if self.mode == "compare":
+                self.comparison = [index] + [k for k in self.comparison if k != index][:1]
+            else:
+                self.mode = "level"
+                self.cycle = None if index == self.cycle else index
+            self.draw()
+        elif target == "csv":
+            from tkinter import filedialog, messagebox
+            entry = self.entries[self.selected]
+            path = filedialog.asksaveasfilename(parent=self.win, defaultextension=".csv",
+                                               initialfile="HaloBattery.csv", filetypes=[("CSV", "*.csv")])
+            if not path:
+                return
+            if not path.lower().endswith(".csv"):
+                messagebox.showerror(self._tr("stats.csv"), self._tr("stats.csv_error"), parent=self.win)
+                return
+            try:
+                timeline.export_csv(path, entry["raw"], entry["name"])
+            except OSError as exc:
+                messagebox.showerror(self._tr("stats.csv"), str(exc), parent=self.win)
+                return
+            self.saved_until = time.perf_counter() + 1.8
+            self.draw()
+            self.win.after(1900, lambda: self.win and self.draw())
         elif target == "copy" and self.entries:
             text = format_device_summary(self.entries[self.selected], language=self.language)
             try:
@@ -1015,25 +1224,31 @@ class _StatsDialog:
             idx = int(target.split(":", 1)[1])
             if 0 <= idx < len(self.entries) and idx != self.selected:
                 self.selected = idx
+                self.cycle = None
+                self.comparison = []
+                self.saved_until = self.copied_until = 0.0
                 self.table_scroll = 0
-                old_w, old_h = self.w, self.h
-                self._refresh_layout()
-                wl, wt, wr, wb = self.work
-                self.x = max(wl, min(self.x, wr - self.w))
-                self.y = max(wt, min(self.y, wb - self.h))
-                if (self.w, self.h) != (old_w, old_h):
-                    geo = f"{self.w}x{self.h}+{self.x}+{self.y}"
-                    self.win.geometry(geo)
-                    self.canvas.configure(width=self.w, height=self.h)
-                    if self.catcher is not None:
-                        self.catcher.geometry(geo)
-                self.draw()
+                self._resize_and_draw()
+
+    def _resize_and_draw(self):
+        old_size = (self.w, self.h)
+        self._refresh_layout()
+        if (self.w, self.h) != old_size:
+            wl, wt, wr, wb = self.work
+            self.x = max(wl, min(self.x, wr - self.w))
+            self.y = max(wt, min(self.y, wb - self.h))
+            geo = f"{self.w}x{self.h}+{self.x}+{self.y}"
+            self.win.geometry(geo)
+            self.canvas.configure(width=self.w, height=self.h)
+            if self.catcher is not None:
+                self.catcher.geometry(geo)
+        self.draw()
 
     def close(self) -> None:
         global _ACTIVE_DIALOG
         if _ACTIVE_DIALOG is self:
             _ACTIVE_DIALOG = None
-        self.images.clear()
+        self._photo = self._chart_key = None
         for t in (self.win, self.catcher):
             if t is not None:
                 try:
@@ -1046,6 +1261,23 @@ class _StatsDialog:
                 self.on_close()
             except Exception:
                 pass
+
+
+def refresh_if_open(snapshot):
+    """Refresh on the existing poll, with all widget access on the Tk thread."""
+    dialog = _ACTIVE_DIALOG
+    if dialog is None:
+        return
+
+    def refresh():
+        if dialog is not _ACTIVE_DIALOG:
+            return
+        key = dialog.entries[dialog.selected]["key"] if dialog.entries else None
+        dialog.entries = snapshot(dialog.language)
+        dialog.selected = next((i for i, e in enumerate(dialog.entries) if e["key"] == key), 0)
+        dialog._resize_and_draw()
+
+    dialog.host.call(refresh)
 
 
 def show(host: flyout.FlyoutHost, entries: List[dict], *,

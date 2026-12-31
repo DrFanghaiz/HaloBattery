@@ -141,9 +141,36 @@ class DownloadTests(TempDirTestCase):
     def test_short_download_is_refused(self):
         data = make_zip(APP_FILES)
         rel = updates.parse_release(release_json(data=data, size=len(data) + 10))
+        opener = mock.Mock(side_effect=lambda req, timeout: FakeResponse(data))
         with self.assertRaisesRegex(ValueError, "incomplete"):
             updates.download(rel, os.path.join(self.tmp, "s"), "1.14.0",
-                             opener=lambda req, timeout: FakeResponse(data))
+                             opener=opener, retries=3, sleep=lambda _: None)
+        self.assertEqual(opener.call_count, 3)
+
+    def test_early_eof_resumes_or_restarts_when_range_is_ignored(self):
+        data = make_zip(APP_FILES)
+        for status in (206, 200):
+            with self.subTest(status=status):
+                rel = updates.parse_release(release_json(data=data, size=len(data) if status == 206 else 0))
+                first = FakeResponse(data[:87])
+                first.headers["Content-Length"] = str(len(data))
+                second = FakeResponse(data[87:] if status == 206 else data)
+                second.status = status
+                opener = mock.Mock(side_effect=[first, second])
+                phases = []
+                stage = os.path.join(self.tmp, str(status))
+                app = updates.download(rel, stage, "1.14.0", opener=opener,
+                                       on_phase=phases.append, sleep=lambda _: None)
+                self.assertEqual(opener.call_args[0][0].get_header("Range"), "bytes=87-")
+                self.assertIn("retrying", phases)
+                self.assertTrue(os.path.isfile(os.path.join(app, "HaloBattery.exe")))
+
+    def test_existing_download_folder_is_never_emptied(self):
+        self.write("existing/personal.old", b"keep")
+        rel = updates.parse_release(release_json(data=make_zip(APP_FILES)))
+        with self.assertRaises(FileExistsError):
+            updates.download(rel, os.path.join(self.tmp, "existing"), "1.14.0", opener=mock.Mock())
+        self.assertEqual(self.read("existing/personal.old"), b"keep")
 
     def test_zip_without_the_exe_is_refused(self):
         with self.assertRaisesRegex(ValueError, "HaloBattery.exe"):
@@ -167,12 +194,15 @@ class SwapTests(TempDirTestCase):
                            "_internal/gone.pyd": b"old only", "portable.txt": b"",
                            "config.json": b"{\"low\": 15}", "history.json": b"{}"}.items():
             self.write("app/" + name, data)
-        self.new = os.path.join(self.tmp, "new")
+        with mock.patch.object(updates.tempfile, "gettempdir", return_value=self.tmp):
+            self.stage = updates.staging_dir()
+        self.new = os.path.join(self.stage, "new")
         for name, data in APP_FILES.items():
-            self.write("new/" + name, data)
+            self.write(os.path.basename(self.stage) + "/new/" + name, data)
 
     def test_program_files_replaced_user_files_kept(self):
         started = []
+        updates.prepare_runner(self.app, self.stage)
         ok = updates.finish_update(self.app, 0, self.new, start=started.append,
                                    sleep=lambda s: None, wait=lambda pid: None)
         self.assertTrue(ok)
@@ -182,11 +212,42 @@ class SwapTests(TempDirTestCase):
         self.assertEqual(self.read("app/config.json"), b"{\"low\": 15}")
         self.assertTrue(os.path.exists(os.path.join(self.app, "portable.txt")))
         self.assertEqual(started, [[os.path.join(self.app, "HaloBattery.exe")]])
-        # the next start removes the old files and the staging folder
-        updates.cleanup(self.app, self.new)
+        # The next start cleans the configured staging root, not just its new/ subdirectory.
+        with mock.patch.object(updates.tempfile, "gettempdir", return_value=self.tmp):
+            updates.cleanup(self.app, self.stage)
         self.assertEqual(sorted(os.listdir(self.app)),
                          ["HaloBattery.exe", "_internal", "config.json", "history.json", "portable.txt"])
         self.assertFalse(os.path.exists(self.new))
+        self.assertFalse(os.path.exists(self.stage))
+
+    def test_swap_and_cleanup_preserve_user_backups_including_previous_install_names(self):
+        names = ("my-backup.old/data", "history.json.old", "HaloBattery.exe.old", "_internal.old/file")
+        for name in names:
+            self.write("app/" + name, b"keep")
+        updates.prepare_runner(self.app, self.stage)
+        self.assertTrue(updates.finish_update(self.app, 0, self.new, start=lambda _: None))
+        with mock.patch.object(updates.tempfile, "gettempdir", return_value=self.tmp):
+            updates.cleanup(self.app, self.stage)
+            updates.cleanup(self.app)
+        for name in names:
+            self.assertEqual(self.read("app/" + name), b"keep")
+
+    def test_cleanup_checks_stage_path_and_layout_even_with_old_settings(self):
+        original = self.write("personal/archive", b"keep")
+        legacy = os.path.join(self.tmp, updates.STAGING_NAME)
+        with mock.patch.object(updates.tempfile, "gettempdir", return_value=self.tmp):
+            updates.cleanup(self.app, os.path.dirname(original))
+            updates.cleanup(self.app, self.stage)  # not a completed update, no runner
+            self.assertTrue(os.path.isfile(original))
+            self.assertTrue(os.path.isdir(self.new))
+            updates.prepare_runner(self.app, self.stage)
+            extra = self.write(os.path.basename(self.stage) + "/archive.old", b"keep")
+            updates.cleanup(self.app, self.stage)
+            self.assertTrue(os.path.isfile(extra))
+            for sub in ("new", "runner"):
+                self.write(f"{updates.STAGING_NAME}/{sub}/HaloBattery.exe")
+            updates.cleanup(self.app, legacy)
+            self.assertFalse(os.path.exists(legacy))
 
     def test_failed_copy_puts_the_old_files_back_and_starts_them(self):
         started = []

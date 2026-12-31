@@ -16,10 +16,10 @@ Installing (the built app only; from source the item opens the release page):
    that is already installed and known to work, never by the download, so a release with
    a broken installer cannot break updating. No script, no PowerShell, no admin rights.
 3. finish_update(), in the runner, waits for the old process to end, moves the old
-   HaloBattery.exe and _internal folder aside (*.old), copies the new ones in, and starts
-   the app from its usual folder. If anything fails on the way, the old files are put
-   back and the old app is started again.
-4. The updated app removes the *.old leftovers and the staging folder (cleanup()) and
+   HaloBattery.exe and _internal folder into a private rollback directory, copies the
+   new ones in, and starts the app from its usual folder. If copying fails, the old
+   files are put back and the old app is started again.
+4. The updated app removes its staging folder (cleanup()) and
    shows the "What's new" window (whatsnew.py).
 
 Only the program files are replaced; settings, the log, the battery history and
@@ -104,12 +104,9 @@ def format_speed(bytes_per_sec: float) -> str:
 
 EXE_NAME = "HaloBattery.exe"
 INTERNAL = "_internal"           # PyInstaller's folder with Python and the libraries
-OLD_SUFFIX = ".old"
+PROGRAM_FILES = (EXE_NAME, INTERNAL)
 STAGING_NAME = "HaloBattery-update"
 FINISH_FLAG = "--finish-update"
-# in the app folder, never copied over or removed: the user's own files
-KEEP = {"portable.txt", "config.json", "config.json.bad", "history.json", "status.json",
-        "halo_battery.log", "halo_battery.log.1", "diagnostics.txt", "notification_icon.png"}
 WAIT_EXIT_S = 30                 # how long the staged copy waits for the old app to end
 RETRY_S = 10                     # antivirus scanners can hold a file for a moment
 
@@ -218,7 +215,7 @@ def can_install(frozen: bool, app_dir: str) -> Tuple[bool, str]:
 
 
 def staging_dir() -> str:
-    return os.path.join(tempfile.gettempdir(), STAGING_NAME)
+    return os.path.join(tempfile.gettempdir(), f"{STAGING_NAME}-{uuid.uuid4().hex}")
 
 
 def _remove(path: str) -> None:
@@ -250,7 +247,7 @@ def download(rel: Release, dest_dir: str, current: str,
              on_phase: Optional[Callable[[str], None]] = None,
              retries: int = DOWNLOAD_RETRIES,
              sleep: Callable[[float], None] = time.sleep) -> str:
-    """Download the release zip into dest_dir (emptied first), check it and unpack it.
+    """Download the release zip into a fresh dest_dir, check it and unpack it.
     -> the unpacked app folder (the one with HaloBattery.exe).
 
     Retries transient network errors automatically (up to `retries` attempts) and
@@ -260,8 +257,7 @@ def download(rel: Release, dest_dir: str, current: str,
     """
     if not rel.zip_url:
         raise ValueError(f"release v{rel.version} has no HaloBattery-{rel.version}.zip")
-    _remove(dest_dir)
-    os.makedirs(dest_dir, exist_ok=True)
+    os.makedirs(dest_dir)
     zip_path = os.path.join(dest_dir, f"HaloBattery-{rel.version}.zip")
     sha = hashlib.sha256()
     done = 0
@@ -339,6 +335,11 @@ def download(rel: Release, dest_dir: str, current: str,
                                 on_detail(done, total, speed_bps)
                     if on_detail is not None:
                         on_detail(done, total, speed_bps)
+                # A server closing early can return EOF instead of raising on read(n).
+                # Resume at the number of bytes written, just as for a reset.
+                _check_cancel()
+                if done < total and attempt + 1 < attempts:
+                    raise http.client.IncompleteRead(b"", total - done)
                 break
             except DownloadCancelled:
                 raise
@@ -377,8 +378,8 @@ def download(rel: Release, dest_dir: str, current: str,
 
         _check_cancel()
         _emit_phase("verifying")
-        if rel.zip_size and done != rel.zip_size:
-            raise ValueError(f"download incomplete: {done} of {rel.zip_size} bytes")
+        if total and done != total:
+            raise ValueError(f"download incomplete: {done} of {total} bytes")
         if rel.sha256 and sha.hexdigest() != rel.sha256:
             raise ValueError("download damaged: SHA-256 does not match the release")
         _check_cancel()
@@ -390,7 +391,7 @@ def download(rel: Release, dest_dir: str, current: str,
         if on_detail is not None:
             on_detail(total or done, total or done, speed_bps)
         return app
-    except DownloadCancelled:
+    except Exception:
         _remove(dest_dir)
         raise
 
@@ -431,11 +432,8 @@ def unpack(zip_path: str, dest: str) -> str:
 def prepare_runner(app_dir: str, staging: str) -> str:
     """Copy the running app's program files into staging/runner -> that folder."""
     runner = os.path.join(staging, "runner")
-    _remove(runner)
     os.makedirs(runner)
-    for e in os.listdir(app_dir):
-        if e.lower() in KEEP or e.endswith(OLD_SUFFIX):
-            continue
+    for e in PROGRAM_FILES:
         src = os.path.join(app_dir, e)
         if os.path.isdir(src):
             shutil.copytree(src, os.path.join(runner, e))
@@ -513,21 +511,19 @@ def _retry(fn, *args, seconds: Optional[float] = None, sleep=time.sleep):
             sleep(0.5)
 
 
-def swap_files(new_app: str, app_dir: str, sleep=time.sleep) -> None:
-    """Replace the program files in app_dir with the ones in new_app. The old ones are
-    moved aside as *.old first; on any error they are moved back and the error raised."""
-    entries = [e for e in os.listdir(new_app) if e.lower() not in KEEP]
+def swap_files(new_app: str, app_dir: str, sleep=time.sleep) -> str:
+    """Replace the two program entries and return the previous build's private folder."""
+    backup = tempfile.mkdtemp(prefix=".HaloBattery-rollback-", dir=app_dir)
     moved: List[Tuple[str, str]] = []
     copied: List[str] = []
     try:
-        for e in entries:
+        for e in PROGRAM_FILES:
             dst = os.path.join(app_dir, e)
             if os.path.exists(dst):
-                old = dst + OLD_SUFFIX
-                _remove(old)
+                old = os.path.join(backup, e)
                 _retry(os.replace, dst, old, sleep=sleep)
                 moved.append((dst, old))
-        for e in entries:
+        for e in PROGRAM_FILES:
             src, dst = os.path.join(new_app, e), os.path.join(app_dir, e)
             copied.append(dst)
             if os.path.isdir(src):
@@ -542,7 +538,10 @@ def swap_files(new_app: str, app_dir: str, sleep=time.sleep) -> None:
                 os.replace(old, dst)
             except OSError as e:
                 log.error("update: could not restore %s: %s", dst, e)
+        if not os.listdir(backup):
+            os.rmdir(backup)
         raise
+    return backup
 
 
 def finish_update(app_dir: str, pid: int, new_app: str,
@@ -554,7 +553,7 @@ def finish_update(app_dir: str, pid: int, new_app: str,
     exe = os.path.join(app_dir, EXE_NAME)
     wait(pid)
     try:
-        swap_files(new_app, app_dir, sleep=sleep)
+        backup = swap_files(new_app, app_dir, sleep=sleep)
         ok = True
         log.info("update: installed into %s", app_dir)
     except Exception as e:
@@ -564,17 +563,27 @@ def finish_update(app_dir: str, pid: int, new_app: str,
         start([exe])
     except OSError as e:
         log.error("update: could not start %s: %s", exe, e)
+        return False
+    if ok:
+        _remove(backup)
     return ok
 
 
 def cleanup(app_dir: str, staging: Optional[str] = None) -> None:
-    """After an update: remove the *.old program files and the staging folder."""
-    try:
-        names = os.listdir(app_dir)
-    except OSError:
-        names = []
-    for n in names:
-        if n.endswith(OLD_SUFFIX):
-            _remove(os.path.join(app_dir, n))
-    if staging and os.path.isdir(staging):
-        _remove(staging)
+    """The staging path comes from editable settings. Only remove our own work area."""
+    if not isinstance(staging, str) or not os.path.isabs(staging):
+        return
+    name = os.path.basename(os.path.abspath(staging))
+    # Also accept the fixed temporary folder used by the pre-1.18.5 runner.
+    if not re.fullmatch(rf"{STAGING_NAME}(?:-[0-9a-f]{{32}})?", name):
+        return
+    root = os.path.normcase(os.path.realpath(staging))
+    temp_root = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+    if root != os.path.join(temp_root, os.path.normcase(name)):
+        return
+    if not all(os.path.isfile(os.path.join(root, sub, EXE_NAME)) for sub in ("new", "runner")):
+        return
+    if (os.path.normcase(os.path.realpath(app_dir)) + os.sep).startswith(root + os.sep):
+        return
+    if set(os.listdir(root)) == {"new", "runner"}:
+        _remove(root)

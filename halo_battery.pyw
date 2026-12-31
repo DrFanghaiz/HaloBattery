@@ -44,7 +44,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 APP_NAME = "HaloBattery"
 APP_TITLE = "Halo Battery"
-VERSION = "1.18.4"
+VERSION = "1.20.0"
 PRETEND_VERSION = ""             # --pretend-version 1.0.0: test the updater with a built copy
 LEGACY_NAME = "BatteryTray"      # the app's previous name (settings and autostart are migrated)
 
@@ -172,7 +172,7 @@ except ImportError:
 import pystray  # noqa: E402
 from pystray import Menu, MenuItem as Item  # noqa: E402
 
-from halo import flyout, history, icons, stats, updates, winevents  # noqa: E402
+from halo import flyout, forecast, history, icons, stats, updates, winevents  # noqa: E402
 from halo import i18n, tray_dpi  # noqa: E402
 import providers as _providers_pkg  # noqa: E402
 from providers import DeviceStatus, hidlist  # noqa: E402
@@ -2049,19 +2049,24 @@ class App:
             Item(tr("menu.exit", version=VERSION), lambda i, it: self.quit()),
         )
 
-    def show_stats(self, owner: Optional[DeviceIcon] = None) -> None:
-        """Open the acrylic Battery Statistics & History window."""
+    def _stats_snapshot(self, lang):
         with self.lock:
-            live = [ic.status for ic in list(self.icons.values()) if getattr(ic, "status", None) is not None]
-            selected_key = owner.status.key if (owner and owner.status) else (live[0].key if live else None)
-            lang = self.cfg.get("language", "en")
-            entries = stats.summarize_devices(
+            live = [ic.status for ic in self.icons.values() if getattr(ic, "status", None) is not None]
+            return stats.summarize_devices(
                 self.history, live,
                 display_name_fn=self.display_name,
                 color_kind_fn=self.state_color_kind,
                 time_left_fn=lambda st: self.time_left_text(st, language=lang),
+                low_for_key=self._low_for_key,
+                estimates=self.cfg.get("time_left", True),
                 language=lang,
             )
+
+    def show_stats(self, owner: Optional[DeviceIcon] = None) -> None:
+        """Open the acrylic Battery Statistics & History window."""
+        lang = self.cfg.get("language", "en")
+        selected_key = owner.status.key if owner and owner.status else None
+        entries = self._stats_snapshot(lang)
         host = getattr(self, "flyout", None)
         if host is None:
             host = getattr(self, "flyout_dialogs", None)
@@ -2222,7 +2227,10 @@ class App:
 
     def low_for(self, st: DeviceStatus) -> int:
         """The low battery level of this device: its own, or the one in Preferences."""
-        own = self.device_low(st.key)
+        return self._low_for_key(st.key)
+
+    def _low_for_key(self, key: str) -> int:
+        own = self.device_low(key)
         return self.cfg["low"] if own is None else own
 
     def set_device_low(self, owner: Optional[DeviceIcon], value: Optional[int]) -> None:
@@ -2283,9 +2291,17 @@ class App:
     # ---------------- time left
     def time_left_text(self, st: DeviceStatus, *, language: Optional[str] = None) -> str:
         """"about 5 h of use left", or "" when turned off or not known yet."""
-        if not self.cfg.get("time_left", True) or st.approx or not st.charging_known:
+        if (not self.cfg.get("time_left", True) or st.approx or not st.charging_known
+                or st.charging or not st.online or st.polling_paused or st.level is None):
             return ""
         lang = language if language is not None else self.cfg.get("language", "en")
+        entry = self.history.devices.get(st.key)
+        if entry and len(entry.get("cycles", ())) >= forecast.MIN_CYCLES:
+            low = self.low_for(st)
+            result = forecast.analyze(entry, st.level, low, details=False)
+            if result.seconds is not None:
+                return i18n.translate("forecast.to_low", language=lang, low=low,
+                                      hours=f"{max(0.1, result.seconds / 3600):.1f}")
         bounds = self.history.seconds_left_range(st.key, st.level)
         if bounds is not None:
             return i18n.format_left_range(bounds[0], bounds[1], language=lang)
@@ -2673,6 +2689,7 @@ class App:
 
         self.show_placeholder(not self.icons)
         self.history.save()
+        stats.refresh_if_open(self._stats_snapshot)
 
     def show_placeholder(self, show: bool) -> None:
         """The "no devices" icon. It is made once and after that only shown or hidden.
