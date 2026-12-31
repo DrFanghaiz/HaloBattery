@@ -6,6 +6,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Browse 24 hours, 7 days, 30 days or all readings. Inspect samples, compare discharges on an online-time axis, view hourly drain and 80% to 20% runtime.
+- Inspect observed charging intervals and export the selected device's original readings to CSV.
+
 ### Fixed
 - Keep user backups during updates. Retry incomplete downloads even when the connection ends without an error.
 - Show the last known reading for offline devices without a live forecast. Exclude zero-duration archives from cycle totals.
