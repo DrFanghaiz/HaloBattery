@@ -19,7 +19,7 @@ import sys
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import flyout, i18n, timeline
+from . import flyout, forecast, i18n, timeline
 
 log = logging.getLogger("halo_battery")
 
@@ -147,6 +147,7 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
                       display_name_fn: Optional[Callable] = None,
                       color_kind_fn: Optional[Callable] = None,
                       time_left_fn: Optional[Callable] = None,
+                      low_for_key: Optional[Callable] = None, estimates: bool = True,
                       language: str = "en") -> List[dict]:
     """Build normalized per-device statistics entries combining live status and history."""
     live_map = {st.key: st for st in live_statuses if st is not None}
@@ -207,7 +208,16 @@ def summarize_devices(history_obj, live_statuses: Sequence = (), *,
             if r is not None:
                 cycle_rows.append(dict(r, index=index))
 
+        low = low_for_key(key) if low_for_key else 20
+        can_predict = (estimates and online and not charging and st.charging_known
+                       and not st.approx and not st.polling_paused)
+        result = forecast.analyze(hd, level if can_predict else None, low)
+        if result.seconds is not None:
+            left_txt = i18n.translate("forecast.to_low", language=language, low=low,
+                                      hours=f"{max(0.1, result.seconds / 3600):.1f}")
         entries.append({
+            "forecast": result,
+            "low": low,
             "key": key,
             "name": name,
             "transport": format_transport(transport, language=language),
@@ -740,7 +750,12 @@ class _StatsDialog:
         rate_unit = "%/h" if e["rate_per_hour"] is not None else ""
         rate_sub = self._tr("stats.current_use", hours=f"{e['use_hours']:.1f}")
         left_raw = e["time_left_text"] or "--"
+        f = e["forecast"]
         left_sub = self._tr("stats.cycles_count", n=e["cycle_count"])
+        if f.seconds is not None:
+            left_sub = self._tr("forecast.active")
+        elif e["time_left_text"]:
+            left_sub = self._tr("forecast.baseline")
 
         cards = (
             (self._tr("stats.metric.level" if e["online"] else "stats.last"), lvl_str, lvl_unit, lvl_col, lvl_sub),
@@ -815,7 +830,7 @@ class _StatsDialog:
         cv, c, px = self.canvas, self.c, self.px
         pad = px(PAD)
         w = self.w - 2 * pad
-        modes = ("level", "compare", "heat", "runtime")
+        modes = ("level", "compare", "heat", "runtime", "forecast")
         timed = self.mode in ("level", "heat")
         period_w = min(px(174), round(w * .38)) if timed else 0
         self._choices([("mode:" + m, self._tr("stats." + m)) for m in modes],
@@ -871,6 +886,8 @@ class _StatsDialog:
                     cv.create_text((x0+x1)//2, y0 + (y1-y0)*.3, text=f"{i:02d}h", font=self.f_small, fill=c["muted"])
                     cv.create_text((x0+x1)//2, y0 + (y1-y0)*.70,
                                    text=f"{rate:.1f}" if rate is not None else "–", font=self.f_small, fill=c["text"])
+        elif self.mode == "forecast":
+            meta = self._draw_forecast(e, pad, top, w, h)
         elif self.mode == "runtime":
             meta = self._tr("stats.band")
             series = timeline.runtime_series(e["cycles"])
@@ -899,6 +916,47 @@ class _StatsDialog:
         self.chart_label = flyout.ellipsize(meta, w, self.f_small.measure)
         self.meta_id = cv.create_text(pad, y, text=self.chart_label, font=self.f_small, fill=c["muted"], anchor="nw")
         return bottom + px(14)
+
+    def _draw_forecast(self, e, x, y, width, height):
+        """Show the evidence for the forecast even before there are enough cycles."""
+        cv, c, px = self.canvas, self.c, self.px
+        f, low = e["forecast"], e["low"]
+        if not 0 < low < 90:
+            return self._tr("forecast.unavailable")
+        if f.cycles < forecast.MIN_CYCLES:
+            state = self._tr("forecast.progress", n=f.cycles, goal=forecast.MIN_CYCLES)
+        else:
+            state = self._tr("forecast.enough" if f.validated else "forecast.wait")
+        meta = state + "      " + (f"≥95% → {low}%" if f.cycles < forecast.MIN_CYCLES
+                                  else self._tr("forecast.coverage", n=f.cycles, low=low))
+        dash = "–"
+        def hours(value):
+            return f"{value:.1f} h" if value is not None else dash
+
+        daily = hours(f.daily_hours)
+        idle = f"{f.idle_fraction:.0%}" if f.idle_fraction is not None else dash
+        eta = datetime.datetime.fromtimestamp(f.eta).strftime("%Y-%m-%d") if f.eta else dash
+        rows = [(self._tr("forecast.daily"), daily, self._tr("forecast.idle"), idle),
+                (self._tr("forecast.eta"), eta, self._tr("forecast.replay"), str(f.tested))]
+        if f.last_80:
+            rows.append((self._tr("forecast.last", low=low), self._tr("forecast.linear") + " " + hours(f.last_80[0]),
+                         self._tr("forecast.measured"), hours(f.last_80[1])))
+        rows.append((self._tr("forecast.mae"), hours(f.mae_hours),
+                     self._tr("forecast.curve"), hours(f.linear_mae_hours)))
+        rh = height / len(rows)
+        for i, row in enumerate(rows):
+            baseline = y + (i + .5) * rh
+            if i:
+                cv.create_line(x, y+i*rh, x+width, y+i*rh, fill=c["line"])
+            for j in (0, 2):
+                start = x + j*width//4 + px(5)
+                end = x + (j+2)*width//4 - px(10)
+                val = row[j+1]
+                value_w = self.f_bold.measure(val)
+                text = flyout.ellipsize(row[j], max(px(20), end-start-value_w-px(5)), self.f_small.measure)
+                cv.create_text(start, baseline, text=text, anchor="w", fill=c["muted"], font=self.f_small)
+                cv.create_text(end, baseline, text=val, anchor="e", fill=c["text"], font=self.f_bold)
+        return meta
 
     def _draw_comparison(self, e, left, top, right, bottom):
         # Align on cumulative online time. Never stretch a partial discharge to a full one.

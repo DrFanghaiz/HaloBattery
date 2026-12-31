@@ -6,6 +6,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-31
+
+### Added
+- On-device time-to-alert forecasts based on each device’s discharge profile. Predictions require three broad discharges, at least two forward tests and a lower average error than a linear estimate.
+- The forecast tab shows collection progress, observed online hours per day, system idle share, an estimated low-alert date when supported and a replay of the last eligible 80% reading.
+
 ### Added
 - Browse 24 hours, 7 days, 30 days or all readings. Inspect samples, compare discharges on an online-time axis, view hourly drain and 80% to 20% runtime.
 - Inspect observed charging intervals and export the selected device's original readings to CSV.
